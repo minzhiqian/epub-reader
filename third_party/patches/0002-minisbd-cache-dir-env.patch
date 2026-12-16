@@ -1,0 +1,11 @@
+--- a/minisbd/models.py
++++ b/minisbd/models.py
+@@ -101,7 +101,7 @@
+         return ""
+ 
+ # This can be overridden at runtime    
+-cache_dir = os.path.join(get_user_cache_dir(), "minisbd")
++cache_dir = os.getenv("MINISBD_CACHE_DIR") or os.path.join(get_user_cache_dir(), "minisbd")
+ 
+ def list_models():
+     return list(MODELS.keys())

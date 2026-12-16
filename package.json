@@ -1,0 +1,13 @@
+{
+  "name": "epub-reader",
+  "version": "1.0.0",
+  "description": "本地运行的英文 EPUB 精读阅读器：离线词典、生词本与记忆曲线复习、书签笔记、段落译文（在线 API 或本地 LibreTranslate 引擎）",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

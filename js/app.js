@@ -1,0 +1,4562 @@
+/* EPUB Reader - 前端交互逻辑
+ * 依赖：vendor/epub.min.js（epub.js 0.3.93）
+ */
+(function () {
+  'use strict';
+
+  const $ = (s) => document.querySelector(s);
+  const DEFAULT_SETTINGS = {
+    fontSize: 19,
+    lineHeight: 1.95,
+    pageWidth: 720,
+    twoPage: false,
+    theme: 'paper',
+    showGloss: true,
+    onlineDict: true,
+    voiceRate: 0.9,
+    accent: 'us',
+    translateProvider: 'local',
+    libreUrl: 'http://127.0.0.1:5000',
+    transFontSize: 15,
+    transCardsCollapsed: false,
+    rightWidth: 0,
+    paraTransMode: 'fold',
+    leftCollapsed: false,
+    rightCollapsed: false,
+  };
+
+  const TAG_NAMES = {
+    zk: '中考', gk: '高考', cet4: '四级', cet6: '六级',
+    ky: '考研', ielts: '雅思', toefl: '托福', GRE: 'GRE',
+  };
+
+  // 记忆曲线：10分钟 → 1小时 → 1天 → 2天 → 4天 → 7天 → 15天 → 30天 → 60天
+  const REVIEW_INTERVALS = [
+    10 * 60 * 1000,
+    60 * 60 * 1000,
+    24 * 60 * 60 * 1000,
+    2 * 24 * 60 * 60 * 1000,
+    4 * 24 * 60 * 60 * 1000,
+    7 * 24 * 60 * 60 * 1000,
+    15 * 24 * 60 * 60 * 1000,
+    30 * 24 * 60 * 60 * 1000,
+    60 * 24 * 60 * 60 * 1000,
+  ];
+  const MASTER_STAGE = 7; // 达到 30 天间隔视为已掌握
+  const RATINGS = {
+    again: { label: '不认识', sub: '10 分钟后' },
+    hard: { label: '模糊', sub: '缩短间隔' },
+    good: { label: '认识', sub: '按曲线推进' },
+    easy: { label: '简单', sub: '拉长间隔' },
+  };
+
+  const state = {
+    vocab: {},
+    translations: {},
+    settings: { ...DEFAULT_SETTINGS },
+    books: [],
+    book: null,
+    rendition: null,
+    toc: [],
+    tocTree: [],
+    tocFlat: [],
+    tocCollapsed: new Set(),
+    activeTocKey: '',
+    _tocBuiltFrom: null,
+    currentBookId: '',
+    currentCfi: '',
+    currentHref: '',
+    currentChapterKey: '',
+    shelfOpen: false,
+    selectionText: '',
+    selectionPos: null,
+    popoverWord: '',
+    dictCount: 0,
+    review: null,
+    selected: new Set(),
+    boundDocs: new WeakSet(),
+    annotatedDocs: new WeakSet(),
+    activeDoc: null,
+    activeIframe: null,
+    sideDict: null,
+    popoverState: null,
+    selectionToken: 0,
+    analysisToken: 0,
+    ignoreClickUntil: 0,
+    phraseHandledAt: 0,
+    pressInfo: null,
+    paraView: null,
+    paraToken: 0,
+    paraEntries: [],
+    bookmarks: [],
+    activeTransCardKey: '',
+    transOpenChapters: new Set(),
+    rightTab: 'dict',
+    tocPinKey: '',
+    tocPinUntil: 0,
+  };
+
+  let saveTimer = null;
+  let progressTimer = null;
+  let selectionTimer = null;
+  let toastTimer = null;
+  let vocabVersion = 1;
+  let scrollRaf = 0;
+  let relocateTimer = 0;
+  let boundaryTimer = 0;
+  let boundaryLoadTimer = 0;
+  let wheelLockUntil = 0;
+  let wheelAcc = 0;
+  let wheelResetTimer = 0;
+  let pendingAnchor = null;
+  let anchorTries = 0;
+  // 纵向连续滚动读位：记录最近一次 epub.js 上报的位置
+  let lastLocation = null;
+  const wordCache = new Map();
+  const trPending = new Map();
+  let tocJumpToken = 0;
+  let speakToken = 0;
+  let shownVocabKeys = [];
+  let audioPlayer = null;
+
+  // ---------------------------------------------------------------- utils
+  function el(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+
+  function cleanWord(raw) {
+    return String(raw || '')
+      .trim()
+      .replace(/[’‘]/g, "'")
+      .replace(/[‐‑‒–—]/g, '-')
+      .replace(/\s+/g, ' ')
+      .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')
+      .replace(/[\d_]/g, '')
+      .slice(0, 120);
+  }
+
+  function wordKey(raw) {
+    return cleanWord(raw).toLowerCase();
+  }
+
+  function isPhraseKey(key) {
+    return /\s/.test(String(key || ''));
+  }
+
+  function hashText(text) {
+    const s = String(text || '');
+    let h = 5381;
+    for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+    return `${(h >>> 0).toString(36)}_${s.length}`;
+  }
+
+  // 从划选文本中提取用于精析的重点词（去重、去停用词）
+  const EN_STOPWORDS = new Set(('a an the and or but if then than so as of to in on at by for from with without into onto about over under again further once here there when where why how all any both each few more most other some such no nor not only own same too very can will just should now is are was were be been being am do does did doing have has had having i you he she it we they me him her them my your his its our their this that these those what which who whom whose').split(' '));
+
+  // 行间注释只取最核心的 1-2 个义项，避免注释过长撑乱排版
+  function shortGloss(entry) {
+    const src = normalizeMeaning(entry?.translation || entry?.definition || '');
+    if (!src) return '';
+    const firstLine = (src.split('\n').find((x) => x.trim()) || '').trim();
+    let text = firstLine
+      .replace(/^[a-z]+\.\s*/i, '')
+      .replace(/[（(][^）)]*[）)]/g, '')
+      .replace(/[[【][^\]】]*[\]】]/g, '')
+      .trim();
+    text = text.split(/[;；]/)[0].trim();
+    const senses = text.split(/[,，、]/).map((s) => s.trim()).filter(Boolean).slice(0, 2);
+    text = senses.join('、') || text;
+    return text.length > 9 ? `${text.slice(0, 9)}…` : text;
+  }
+
+  function normalizeMeaning(text) {
+    return String(text || '')
+      .replace(/\\n/g, '\n')
+      .replace(/\s*\n\s*/g, '\n')
+      .replace(/\s*\/\s*/g, ' / ')
+      .trim();
+  }
+
+  function toast(msg) {
+    const t = $('#toast');
+    t.textContent = msg;
+    t.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.hidden = true; }, 2200);
+  }
+
+  async function api(url, options) {
+    const res = await fetch(url, options);
+    let body;
+    try { body = await res.json(); } catch (_) { body = {}; }
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    return body;
+  }
+
+  function saveState() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      api('/api/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          vocabulary: state.vocab,
+          translations: state.translations,
+          settings: state.settings,
+          bookmarks: state.bookmarks,
+          lastBookId: state.currentBookId,
+        }),
+      }).catch((e) => console.warn('保存状态失败', e));
+    }, 350);
+  }
+
+  function pickEnglishVoice(accent) {
+    try {
+      const voices = window.speechSynthesis?.getVoices?.() || [];
+      const want = accent === 'uk' ? 'en-gb' : 'en-us';
+      const english = voices.filter((v) => /^en([-_]|$)/i.test(String(v.lang || '')));
+      const score = (v) => {
+        const lang = String(v.lang || '').toLowerCase().replace('_', '-');
+        const name = String(v.name || '');
+        let s = 0;
+        if (lang === want) s += 12;
+        else if (lang.startsWith(want.slice(0, 2))) s += 4;
+        if (/natural|neural|online|premium/i.test(name)) s += 6;
+        if (/google|aria|jenny|guy|samantha|daniel|serena|zira|david|mark|allison|ava|tom/i.test(name)) s += 3;
+        if (/chinese|中文|普通话|xiaoxiao|xiaoyi|yunxi|huihui|kangkang/i.test(name)) s -= 30;
+        return s;
+      };
+      return english.sort((a, b) => score(b) - score(a))[0] || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // 通用朗读（句子/译文），单词请优先用 speakWord 的真人发音
+  function speakText(text, lang = 'en-US') {
+    const value = String(text || '').trim();
+    if (!value) return false;
+    try {
+      if (!('speechSynthesis' in window)) return false;
+      const synth = window.speechSynthesis;
+      const isZh = /^zh/i.test(lang);
+      const accent = state.settings.accent === 'uk' ? 'uk' : 'us';
+      const targetLang = isZh ? 'zh-CN' : (accent === 'uk' ? 'en-GB' : 'en-US');
+      const utter = new SpeechSynthesisUtterance(value.slice(0, 400));
+      utter.lang = targetLang;
+      utter.rate = Number(state.settings.voiceRate) || 0.9;
+      utter.pitch = 1;
+      const chosen = isZh
+        ? ((synth.getVoices() || []).find((v) => /^zh/i.test(String(v.lang || ''))) || null)
+        : pickEnglishVoice(accent);
+      if (chosen) utter.voice = chosen;
+      synth.cancel();
+      synth.speak(utter);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function stopSpeaking() {
+    try { window.speechSynthesis?.cancel?.(); } catch (_) { /* ignore */ }
+    try {
+      if (audioPlayer) {
+        audioPlayer.pause();
+        audioPlayer.currentTime = 0;
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  // 单词发音：优先播放有道的真人音频（服务端代理并本地缓存），失败时回退系统英文语音
+  function speakWord(rawWord) {
+    const word = wordKey(rawWord);
+    if (!word) return;
+    const token = ++speakToken;
+    const accent = state.settings.accent === 'uk' ? 'uk' : 'us';
+    stopSpeaking();
+    const audio = new Audio();
+    audio.preload = 'auto';
+    audio.src = `/api/audio?word=${encodeURIComponent(word)}&accent=${accent}`;
+    audioPlayer = audio;
+    let settled = false;
+    const fallback = () => {
+      if (settled || token !== speakToken) return;
+      settled = true;
+      speakText(word, accent === 'uk' ? 'en-GB' : 'en-US');
+    };
+    audio.onerror = fallback;
+    audio.onloadeddata = () => { settled = true; };
+    try {
+      const p = audio.play();
+      if (p && typeof p.catch === 'function') p.catch(fallback);
+    } catch (_) {
+      fallback();
+    }
+  }
+
+  // 兼容旧调用：英文文本用系统语音（不用于单词）
+  function speak(text, lang = 'en-US') {
+    if (/^zh/i.test(lang)) return speakText(text, lang);
+    const value = String(text || '').trim();
+    if (/^[A-Za-z][A-Za-z'’\-]*$/.test(value)) return speakWord(value);
+    return speakText(value, lang);
+  }
+
+  // ---------------------------------------------------------------- reader theme
+  function bookThemeCss() {
+    const s = state.settings;
+    const palettes = {
+      paper: { bg: '#fbf9f3', fg: '#262b29', gloss: '#96703a', mark: '#bf8a2e', rule: 'rgba(60,70,66,.14)', link: '#2f6d5e', sel: 'rgba(191,138,46,.18)' },
+      sepia: { bg: '#f4ecdb', fg: '#3a3227', gloss: '#8c6a38', mark: '#b07a2a', rule: 'rgba(90,70,40,.16)', link: '#2f6d5e', sel: 'rgba(176,122,42,.20)' },
+      night: { bg: '#1b2125', fg: '#d7dedb', gloss: '#b9a072', mark: '#cfa85f', rule: 'rgba(220,230,225,.12)', link: '#7fc3b0', sel: 'rgba(207,168,95,.20)' },
+    };
+    const palette = palettes[s.theme] || palettes.paper;
+    const lineHeight = Math.min(2.4, Math.max(1.5, Number(s.lineHeight) || 1.95));
+    const pageWidth = Math.min(1100, Math.max(440, Number(s.pageWidth) || 720));
+    const twoPage = !!s.twoPage;
+    // 注音式（ruby）行间注释：中文释义排在单词正上方，并由浏览器自动为整行
+    // 预留注音高度，不会压住上一行或遮挡原文。
+    return `
+      html, body {
+        background: ${palette.bg} !important;
+        color: ${palette.fg} !important;
+        font-family: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, "Songti SC", "Noto Serif CJK SC", serif !important;
+        font-size: ${s.fontSize}px !important;
+        line-height: ${lineHeight} !important;
+        -webkit-font-smoothing: antialiased;
+      }
+      body {
+        max-width: ${twoPage ? 'none' : `${pageWidth}px`} !important;
+        margin: ${twoPage ? '0' : '0 auto'} !important;
+        padding: ${twoPage ? '14px 0 26px' : '54px 46px 130px'} !important;
+        text-align: left !important;
+        overflow-wrap: break-word;
+        word-break: normal;
+        ${twoPage ? `column-rule: 1px solid ${palette.rule} !important;` : ''}
+      }
+      /* 正文字号统一由阅读设置控制：覆盖 EPUB 内嵌样式给段落/容器写死的字号 */
+      p, div, li, blockquote, td, th, dd, dt, figcaption, article, section, aside, main {
+        font-size: 1em !important;
+        line-height: inherit !important;
+      }
+      p {
+        margin: 0 0 1.05em !important;
+        text-indent: 0 !important;
+      }
+      h1, h2, h3, h4 {
+        font-weight: 600 !important;
+        line-height: 1.32 !important;
+        margin: 1.5em 0 .7em !important;
+        letter-spacing: .01em;
+      }
+      h1 { font-size: 1.5em !important; }
+      h2 { font-size: 1.3em !important; }
+      h3 { font-size: 1.12em !important; }
+      blockquote {
+        margin: 1.2em 0 !important;
+        padding: 0 0 0 1em !important;
+        border-left: 2px solid ${palette.rule} !important;
+        color: ${palette.gloss} !important;
+      }
+      img, svg, video { max-width: 100% !important; height: auto !important; }
+      hr { border: 0 !important; height: 1px !important; background: ${palette.rule} !important; margin: 2em 0 !important; }
+      a { color: ${palette.link} !important; text-decoration: none !important; }
+      ::selection { background: ${palette.sel} !important; }
+
+      ruby.epub-vocab {
+        ruby-position: over;
+        ruby-align: center;
+        cursor: pointer;
+        background: transparent !important;
+        border: 0 !important;
+        padding: 0 !important;
+        margin: 0 !important;
+        font: inherit !important;
+        color: inherit !important;
+        text-indent: 0 !important;
+        text-shadow: none !important;
+      }
+      ruby.epub-vocab .epub-word {
+        border-bottom: 1.5px solid ${palette.mark} !important;
+        padding-bottom: .5px;
+        border-radius: 1px;
+      }
+      ruby.epub-vocab:hover .epub-word { background: ${palette.sel}; }
+      ruby.epub-vocab rt.epub-gloss {
+        font-family: -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif !important;
+        font-size: .47em !important;
+        line-height: 1.25 !important;
+        font-weight: 500 !important;
+        letter-spacing: 0 !important;
+        color: ${palette.gloss} !important;
+        background: transparent !important;
+        white-space: nowrap;
+        text-decoration: none !important;
+        text-transform: none !important;
+        user-select: none;
+        -webkit-user-select: none;
+        padding-bottom: 2px;
+        pointer-events: none;
+      }
+      .epub-hide-gloss ruby.epub-vocab rt.epub-gloss { display: none !important; }
+      ruby.epub-vocab.epub-phrase .epub-word {
+        border-bottom-style: double !important;
+        border-bottom-width: 3px !important;
+      }
+      button.epub-para-btn {
+        all: unset;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 1.35em;
+        height: 1.35em;
+        margin-left: .32em;
+        vertical-align: middle;
+        border: 1px solid ${palette.rule};
+        border-radius: 50%;
+        font-family: -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+        font-size: .52em;
+        line-height: 1;
+        color: ${palette.gloss};
+        background: transparent;
+        cursor: pointer;
+        opacity: .38;
+        user-select: none;
+        -webkit-user-select: none;
+        transition: opacity .15s, background .15s, border-color .15s;
+      }
+      p:hover button.epub-para-btn, button.epub-para-btn:hover, button.epub-para-btn.on {
+        opacity: 1;
+        border-color: ${palette.mark};
+        background: ${palette.sel};
+      }
+      .epub-para-flash {
+        animation: epub-para-flash 1.25s ease-out;
+        border-radius: 3px;
+      }
+      @keyframes epub-para-flash {
+        0% { background-color: ${palette.sel}; }
+        100% { background-color: transparent; }
+      }
+    `;
+  }
+
+  function injectStyleInto(doc) {
+    if (!doc || !doc.documentElement) return;
+    const css = bookThemeCss();
+    // 相同 CSS 不重复写入，避免每次渲染都触发整章样式重算
+    if (doc.__epubCss !== css) {
+      let style = doc.getElementById('epub-reader-style');
+      if (!style) {
+        style = doc.createElement('style');
+        style.id = 'epub-reader-style';
+        (doc.head || doc.documentElement).appendChild(style);
+      }
+      style.textContent = css;
+      doc.__epubCss = css;
+    }
+    doc.documentElement.classList.toggle('epub-hide-gloss', !state.settings.showGloss);
+  }
+
+  function applyBookTheme() {
+    // epub.js 0.3.93 的 themes.inject 不处理 registerCss 的字符串，
+    // 因此直接向每个章节文档注入 <style>，确保行间注释样式生效。
+    allDocs().forEach(injectStyleInto);
+    // 字号/行距改变后让连续滚动模式重新计算每章高度
+    if (state.rendition?.manager?.views) {
+      clearTimeout(applyBookTheme._t);
+      applyBookTheme._t = setTimeout(() => {
+        try {
+          const m = state.rendition?.manager;
+          const views = m?.views?.all?.() || m?.views?._views || [];
+          views.forEach((v) => {
+            try { v.expand?.(true); } catch (_) { /* ignore */ }
+          });
+          m?.check?.();
+        } catch (_) { /* ignore */ }
+      }, 30);
+    }
+  }
+
+  function clampRightWidth(width) {
+    const ws = document.querySelector('.workspace');
+    const total = ws ? ws.getBoundingClientRect().width : window.innerWidth;
+    const leftEl = $('#sidebar-left');
+    const leftW = leftEl && getComputedStyle(leftEl).display !== 'none' ? leftEl.getBoundingClientRect().width : 0;
+    const max = Math.max(300, Math.min(760, total - leftW - 360));
+    const min = Math.min(280, max);
+    return Math.round(Math.max(min, Math.min(max, Number(width) || 0)));
+  }
+
+  // 应用用户拖动保存的右侧栏宽度；未设置时沿用默认栏宽
+  function applyRightWidth() {
+    const ws = document.querySelector('.workspace');
+    if (!ws) return;
+    const raw = Number(state.settings.rightWidth) || 0;
+    if (!raw || state.settings.rightCollapsed) {
+      ws.style.removeProperty('--right-w');
+      return;
+    }
+    ws.style.setProperty('--right-w', `${clampRightWidth(raw)}px`);
+  }
+
+  function applyPanelLayout() {
+    const ws = document.querySelector('.workspace');
+    if (!ws) return;
+    const lc = !!state.settings.leftCollapsed;
+    const rc = !!state.settings.rightCollapsed;
+    ws.classList.toggle('left-collapsed', lc);
+    ws.classList.toggle('right-collapsed', rc);
+    ws.classList.toggle('trans-tab', state.rightTab === 'trans' && !rc);
+    const expL = $('#btn-expand-left');
+    const expR = $('#btn-expand-right');
+    if (expL) expL.hidden = !lc;
+    if (expR) expR.hidden = !rc;
+    applyRightWidth();
+  }
+
+  function applyReaderLayout() {
+    const v = $('#viewer');
+    if (!v) return;
+    const s = state.settings;
+    const pageWidth = Math.min(1100, Math.max(440, Number(s.pageWidth) || 720));
+    if (s.twoPage) {
+      // 双页并排：版心总宽受 pageWidth 控制，左右两页并排显示
+      v.style.left = '0';
+      v.style.right = '0';
+      v.style.margin = '0 auto';
+      v.style.width = `min(100%, ${pageWidth}px)`;
+    } else {
+      v.style.left = '';
+      v.style.right = '';
+      v.style.margin = '';
+      v.style.width = '';
+    }
+    document.body.dataset.spread = s.twoPage ? '1' : '0';
+  }
+
+  function approxCharsPerLine() {
+    const s = state.settings;
+    const pageWidth = Math.min(1100, Math.max(440, Number(s.pageWidth) || 720));
+    const fontSize = Number(s.fontSize) || 19;
+    const paneW = $('#reading-pane')?.clientWidth || 900;
+    let textW;
+    if (s.twoPage) {
+      // 双页：跨页总宽 = min(可用宽度, pageWidth)，每页再减去中缝/内边距
+      const viewerW = Math.min(paneW, pageWidth);
+      textW = viewerW / 2 - 44;
+    } else {
+      // 单页：版心宽度内再减去左右页面留白
+      textW = Math.min(paneW, pageWidth) - 92;
+    }
+    // 英文平均字宽约 0.52em
+    return Math.max(10, Math.round(Math.max(120, textW) / (fontSize * 0.52)));
+  }
+
+  function applyTransFontSize() {
+    const transFont = Math.min(26, Math.max(12, Number(state.settings.transFontSize) || 15));
+    document.documentElement.style.setProperty('--trans-font-size', `${transFont}px`);
+    const setTransFont = $('#set-transfontsize');
+    if (setTransFont) setTransFont.value = transFont;
+    const setTransFontVal = $('#set-transfontsize-val');
+    if (setTransFontVal) setTransFontVal.textContent = `${transFont}px`;
+    const transFontVal = $('#trans-font-val');
+    if (transFontVal) transFontVal.textContent = `${transFont}px`;
+  }
+
+  function applySettings() {
+    const s = state.settings;
+    document.body.dataset.theme = s.theme;
+    $('#theme-select').value = s.theme;
+    $('#gloss-toggle').checked = !!s.showGloss;
+    const pageWidth = Math.min(1100, Math.max(440, Number(s.pageWidth) || 720));
+    $('#set-fontsize').value = s.fontSize;
+    $('#set-fontsize-val').textContent = `${s.fontSize}px`;
+    applyTransFontSize();
+    $('#set-pagewidth').value = pageWidth;
+    $('#toolbar-width').value = pageWidth;
+    $('#set-pagewidth-val').textContent = `${pageWidth}px · 约 ${approxCharsPerLine()} 字/行`;
+    $('#set-twopage').checked = !!s.twoPage;
+    const spreadBtn = $('#spread-toggle');
+    spreadBtn.textContent = s.twoPage ? '双页' : '单页';
+    spreadBtn.classList.toggle('active', !!s.twoPage);
+    $('#set-lineheight').value = s.lineHeight;
+    $('#set-lineheight-val').textContent = s.lineHeight.toFixed(1);
+    $('#set-rate').value = s.voiceRate;
+    $('#set-rate-val').textContent = `${s.voiceRate.toFixed(1)}×`;
+    const accentSel = $('#set-accent');
+    if (accentSel) accentSel.value = s.accent === 'uk' ? 'uk' : 'us';
+    $('#set-theme').value = s.theme;
+    $('#set-gloss').checked = !!s.showGloss;
+    $('#set-online').checked = !!s.onlineDict;
+    syncTranslateUI();
+    applyPanelLayout();
+    applyReaderLayout();
+    applyBookTheme();
+    scheduleParaLayout();
+  }
+
+  function allIframes() { return Array.from(document.querySelectorAll('#viewer iframe')); }
+
+  function getIframe() {
+    if (state.activeIframe && state.activeIframe.isConnected) return state.activeIframe;
+    return allIframes()[0] || null;
+  }
+
+  function getDoc() {
+    if (state.activeDoc && state.activeDoc.defaultView && state.activeDoc.defaultView.frameElement?.isConnected) {
+      return state.activeDoc;
+    }
+    const f = getIframe();
+    return f ? (f.contentDocument || (f.contentWindow && f.contentWindow.document)) : null;
+  }
+
+  function allDocs() {
+    const docs = allIframes().map((f) => f.contentDocument || (f.contentWindow && f.contentWindow.document));
+    const active = getDoc();
+    if (active && !docs.includes(active)) docs.push(active);
+    return docs.filter(Boolean);
+  }
+
+  // ---------------------------------------------------------------- annotations
+  const WORD_RE_SRC = /[\p{L}]+(?:['’\-][\p{L}]+)*/gu;
+
+  function phraseRegex(key) {
+    const tokens = String(key || '').split(' ').filter(Boolean).map((tok) =>
+      tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/'/g, "['’]")
+        .replace(/-/g, '[-‐‑‒–—]')
+    );
+    if (!tokens.length) return null;
+    try {
+      return new RegExp(`(?<![\\p{L}\\p{N}])${tokens.join('\\s+')}(?![\\p{L}\\p{N}])`, 'giu');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function annotateDoc(doc, force = false) {
+    if (!doc || !doc.body) return;
+    doc.documentElement?.classList.toggle('epub-hide-gloss', !state.settings.showGloss);
+    // 同一版生词表已标注过就跳过：避免滚动/翻页时反复扫描整章
+    if (!force && doc.__epubVocabVersion === vocabVersion) return;
+    doc.__epubVocabVersion = vocabVersion;
+
+    const vocabKeys = Object.keys(state.vocab);
+    const hasVocab = vocabKeys.length > 0;
+    if (!hasVocab) {
+      unwrapAllMarks(doc);
+      return;
+    }
+
+    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (!parent || !node.nodeValue || !/\p{L}/u.test(node.nodeValue)) return NodeFilter.FILTER_REJECT;
+        if (parent.closest('.epub-vocab, .epub-para-trans, .epub-para-btn, script, style, noscript, a, button, sup, rt')) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+
+    // 词组优先：按长度从长到短匹配，避免被单个生词切碎
+    const phraseEntries = vocabKeys
+      .filter((k) => isPhraseKey(k) && state.vocab[k])
+      .sort((a, b) => b.length - a.length)
+      .map((k) => ({ key: k, re: phraseRegex(k) }))
+      .filter((x) => x.re);
+    const wordRe = new RegExp(WORD_RE_SRC.source, 'gu');
+
+    for (const node of nodes) {
+      if (!node.parentNode) continue;
+      const text = node.nodeValue;
+      const hits = [];
+
+      if (phraseEntries.length) {
+        for (const { key, re } of phraseEntries) {
+          re.lastIndex = 0;
+          let m;
+          while ((m = re.exec(text)) !== null) {
+            if (!m[0]) { re.lastIndex += 1; continue; }
+            hits.push({ index: m.index, length: m[0].length, text: m[0], key, phrase: true });
+          }
+        }
+      }
+      wordRe.lastIndex = 0;
+      let match;
+      while ((match = wordRe.exec(text)) !== null) {
+        const key = match[0].replace(/[’‘]/g, "'").toLowerCase();
+        if (state.vocab[key]) hits.push({ index: match.index, length: match[0].length, text: match[0], key });
+      }
+      // 没有生词的文本节点原样保留，不做 DOM 重建（关键性能优化）
+      if (!hits.length) continue;
+
+      // 去掉互相重叠的命中：词组优先，其次更长的匹配
+      hits.sort((a, b) => (b.phrase ? 1 : 0) - (a.phrase ? 1 : 0) || b.length - a.length || a.index - b.index);
+      const chosen = [];
+      const taken = [];
+      for (const h of hits) {
+        const end = h.index + h.length;
+        if (taken.some(([s, e]) => h.index < e && end > s)) continue;
+        taken.push([h.index, end]);
+        chosen.push(h);
+      }
+      chosen.sort((a, b) => a.index - b.index);
+
+      const frag = doc.createDocumentFragment();
+      let last = 0;
+      for (const hit of chosen) {
+        if (hit.index > last) frag.appendChild(doc.createTextNode(text.slice(last, hit.index)));
+        const entry = state.vocab[hit.key];
+        const glossText = shortGloss(entry) || hit.key;
+        // 用 <ruby> 注音结构：单词/词组为基底，中文释义排在正上方，
+        // 浏览器会把注音计入行高，因此不会遮挡上一行文字。
+        const ruby = doc.createElement('ruby');
+        ruby.className = `epub-vocab${hit.phrase ? ' epub-phrase' : ''}`;
+        ruby.dataset.word = hit.key;
+        ruby.dataset.original = hit.text;
+        ruby.dataset.gloss = glossText;
+        const base = doc.createElement('span');
+        base.className = 'epub-word';
+        base.textContent = hit.text;
+        const gloss = doc.createElement('rt');
+        gloss.className = 'epub-gloss';
+        gloss.textContent = glossText;
+        ruby.append(base, gloss);
+        ruby.title = normalizeMeaning(entry.translation || '').split('\n')[0] || hit.key;
+        frag.appendChild(ruby);
+        last = hit.index + hit.length;
+      }
+      if (last < text.length) frag.appendChild(doc.createTextNode(text.slice(last)));
+      node.parentNode.replaceChild(frag, node);
+    }
+  }
+
+  function unwrapAllMarks(doc) {
+    if (!doc) return;
+    doc.querySelectorAll('.epub-vocab').forEach((span) => {
+      const parent = span.parentNode;
+      if (!parent) return;
+      const original = span.dataset.original || span.querySelector('.epub-word')?.textContent || span.textContent;
+      parent.replaceChild(doc.createTextNode(original), span);
+    });
+    doc.body?.normalize();
+  }
+
+  function unmarkWord(word) {
+    allDocs().forEach((doc) => {
+      doc.querySelectorAll('.epub-vocab').forEach((span) => {
+        if (span.dataset.word === word) {
+          const parent = span.parentNode;
+          if (!parent) return;
+          const original = span.dataset.original || span.querySelector('.epub-word')?.textContent || span.textContent;
+          parent.replaceChild(doc.createTextNode(original), span);
+          parent.normalize();
+        }
+      });
+    });
+  }
+
+  function markAllNow() {
+    allDocs().forEach((doc) => {
+      annotateDoc(doc, true);
+      refreshParagraphs(doc);
+    });
+  }
+
+  // ---------------------------------------------------------------- paragraph translation
+  function paragraphText(block) {
+    try {
+      return plainTextOf(block).replace(/\s+/g, ' ').trim().slice(0, 3000);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function paraBlocks(doc) {
+    if (!doc || !doc.body) return [];
+    return Array.from(doc.body.querySelectorAll('p, blockquote')).filter((b) => {
+      if (b.closest('.epub-para-trans')) return false;
+      const text = paragraphText(b);
+      if (text.length < 12 || !/[A-Za-z]{2,}/.test(text)) return false;
+      if (b.querySelector('img, svg, figure') && !/[A-Za-z]{4,}\s+[A-Za-z]{2,}/.test(text)) return false;
+      return true;
+    });
+  }
+
+  function ensureParaButton(block, doc, key) {
+    let btn = block.querySelector(':scope > button.epub-para-btn');
+    if (!btn) {
+      btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'epub-para-btn';
+      btn.textContent = '译';
+      btn.title = '查看本段译文（显示在右侧）';
+      btn.setAttribute('aria-label', '查看本段译文');
+      block.appendChild(btn);
+    }
+    btn.dataset.paraKey = key;
+    const entry = paraEntryOf(key);
+    btn.classList.toggle('on', !!(entry && !entry.collapsed));
+    btn.title = entry
+      ? (entry.collapsed ? '展开本段译文' : '收起本段译文')
+      : '查看本段译文（显示在右侧）';
+    return btn;
+  }
+
+  function refreshParaBlock(block, doc) {
+    if (!block || !block.isConnected) return;
+    const text = paragraphText(block);
+    if (!text) return;
+    const key = hashText(text);
+    block.dataset.paraKey = key;
+    ensureParaButton(block, doc, key);
+  }
+
+  function refreshParagraphs(doc) {
+    if (!doc || !doc.body) return;
+    paraBlocks(doc).forEach((b) => refreshParaBlock(b, doc));
+  }
+
+  function syncParaButtons() {
+    allDocs().forEach((doc) => {
+      paraBlocks(doc).forEach((block) => {
+        const text = paragraphText(block);
+        if (!text) return;
+        const btn = block.querySelector(':scope > button.epub-para-btn');
+        if (!btn) return;
+        const key = hashText(text);
+        const entry = paraEntryOf(key);
+        btn.dataset.paraKey = key;
+        btn.classList.toggle('on', !!(entry && !entry.collapsed));
+        btn.title = entry
+          ? (entry.collapsed ? '展开本段译文' : '收起本段译文')
+          : '查看本段译文（显示在右侧）';
+      });
+    });
+  }
+
+  // ---- 段落译文：右侧独立栏，逐段累积显示，与原文段落开头对齐并同步滚动 ----
+  function paraEntryOf(key) {
+    return (state.paraEntries || []).find((e) => e.key === key) || null;
+  }
+
+  function paraStorageKey(bookId) {
+    return `epub.paraEntries.${bookId}`;
+  }
+
+  // 已保存的译文一律视为可用（不因切换翻译引擎而失效），保证重开书仍能看到上次译文
+  function savedTranslationOf(text) {
+    if (!text) return null;
+    const saved = state.translations?.[text];
+    if (saved && saved.text && !saved.error) return { ...saved, cached: true };
+    return null;
+  }
+
+  function persistParaEntries() {
+    if (!state.currentBookId) return;
+    try {
+      const data = (state.paraEntries || []).map((e) => {
+        const out = {
+          key: e.key, text: e.text, collapsed: !!e.collapsed,
+          loc: e.loc && (e.loc.cfi || e.loc.href) ? { href: e.loc.href || '', cfi: e.loc.cfi || '', chapter: e.loc.chapter || '' } : null,
+        };
+        // 译文正文与来源随段落一起存入 localStorage，即使服务端 state 丢失或切换引擎也能恢复显示
+        if (e.result && e.result.text) {
+          out.result = {
+            text: e.result.text,
+            source: e.result.source || '',
+            provider: e.result.provider || '',
+            at: e.result.at || 0,
+          };
+        }
+        return out;
+      });
+      localStorage.setItem(paraStorageKey(state.currentBookId), JSON.stringify(data));
+    } catch (_) { /* ignore */ }
+  }
+
+  function loadParaEntries(bookId) {
+    state.paraEntries = [];
+    if (!bookId) return;
+    try {
+      const storeKey = paraStorageKey(bookId);
+      let raw = localStorage.getItem(storeKey);
+      if (!raw) {
+        // 兼容旧版本（原前缀）保存在浏览器本地的段落译文记录
+        const legacy = localStorage.getItem(`ebub.paraEntries.${bookId}`);
+        if (legacy) {
+          raw = legacy;
+          try {
+            localStorage.setItem(storeKey, legacy);
+            localStorage.removeItem(`ebub.paraEntries.${bookId}`);
+          } catch (_) { /* ignore */ }
+        }
+      }
+      const arr = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(arr)) return;
+      const seen = new Set();
+      arr.forEach((it) => {
+        const text = String(it?.text || '').trim();
+        if (!text) return;
+        const key = it.key || hashText(text);
+        if (seen.has(key)) return;
+        seen.add(key);
+        const inlineResult = it?.result && String(it.result.text || '').trim()
+          ? { text: String(it.result.text), source: it.result.source || '', provider: it.result.provider || '', at: it.result.at || 0, cached: true }
+          : null;
+        const saved = inlineResult || savedTranslationOf(text);
+        state.paraEntries.push({
+          key,
+          text,
+          status: saved ? 'done' : 'idle',
+          result: saved || null,
+          error: '',
+          collapsed: !!it.collapsed,
+          loc: it.loc && (it.loc.cfi || it.loc.href) ? { href: it.loc.href || '', cfi: it.loc.cfi || '', chapter: it.loc.chapter || '' } : null,
+        });
+      });
+    } catch (_) {
+      state.paraEntries = [];
+    }
+  }
+
+  function findParaBlockByKey(key) {
+    if (!key) return null;
+    for (const doc of allDocs()) {
+      if (!doc || !doc.body) continue;
+      const blocks = doc.querySelectorAll('p[data-para-key], blockquote[data-para-key]');
+      for (const b of blocks) {
+        if (b.dataset.paraKey === key) return b;
+      }
+    }
+    return null;
+  }
+
+  function updateTransCount() {
+    const n = (state.paraEntries || []).length;
+    const cnt = $('#trans-count');
+    if (cnt) cnt.textContent = n ? `段落译文（${n}）` : '段落译文';
+    const btn = $('#trans-fold-all');
+    if (btn) {
+      const allCollapsed = n > 0 && state.paraEntries.every((e) => e.collapsed);
+      btn.textContent = allCollapsed ? '全部展开' : '全部折叠';
+      btn.title = allCollapsed ? '展开全部译文' : '折叠全部译文';
+      btn.disabled = n === 0;
+    }
+  }
+
+  let paraLayoutRaf = 0;
+  function scheduleParaLayout() {
+    if (paraLayoutRaf) return;
+    paraLayoutRaf = requestAnimationFrame(() => {
+      paraLayoutRaf = 0;
+      layoutParaTrans();
+    });
+  }
+
+  // 让每段译文的顶部跟随对应原文段落的位置；译文比段落高时依次顺延，避免互相遮挡
+  function layoutParaTrans() {
+    const body = $('#para-trans-body');
+    const pane = $('#rpanel-trans');
+    if (!body || !pane || pane.hidden) return;
+    const nodes = Array.from(body.querySelectorAll('.para-tr'));
+    if (!nodes.length) return;
+    const bodyRect = body.getBoundingClientRect();
+    if (!bodyRect.height || !bodyRect.width) return;
+    const paginated = isPaginated();
+    const containerEl = getContainer();
+    const viewCr = containerEl ? containerEl.getBoundingClientRect() : null;
+    const cr = paginated ? viewCr : null;
+    const placed = [];
+    nodes.forEach((node) => {
+      const key = node.dataset.key;
+      const block = findParaBlockByKey(key);
+      const frame = block?.ownerDocument?.defaultView?.frameElement;
+      if (!block || !block.isConnected || !frame || !frame.isConnected) {
+        node.style.display = 'none';
+        return;
+      }
+      const fr = frame.getBoundingClientRect();
+      const pr = block.getBoundingClientRect();
+      if (paginated) {
+        // 双页分页模式：只显示当前可见页范围内的译文（按段落实际视口坐标判断）
+        if (cr) {
+          const left = fr.left + pr.left;
+          const right = left + pr.width;
+          const top = fr.top + pr.top;
+          const bottom = top + pr.height;
+          const visible = right > cr.left + 2 && left < cr.right - 2 && bottom > cr.top + 2 && top < cr.bottom - 2;
+          if (!visible) {
+            node.style.display = 'none';
+            return;
+          }
+        } else if (!(pr.right > 0 && pr.left < frame.clientWidth && pr.bottom > 0 && pr.top < frame.clientHeight)) {
+          node.style.display = 'none';
+          return;
+        }
+      }
+      node.style.display = '';
+      const absTop = fr.top + pr.top;
+      placed.push({ node, absTop, desired: Math.round(absTop - bodyRect.top) });
+    });
+    placed.sort((a, b) => a.desired - b.desired);
+    let cursor = -1e9;
+    placed.forEach(({ node, desired }) => {
+      const top = Math.max(desired, cursor);
+      node.style.top = `${top}px`;
+      cursor = top + node.offsetHeight + 6;
+    });
+    if (viewCr && placed.length) {
+      // 视口顶部附近的译文卡片自动高亮，便于知道当前读到哪一段
+      let bestKey = '';
+      let bestDist = Infinity;
+      placed.forEach(({ node, absTop }) => {
+        if (absTop < viewCr.top - 90 || absTop > viewCr.bottom - 30) return;
+        const d = Math.abs(absTop - (viewCr.top + 24));
+        if (d < bestDist) { bestDist = d; bestKey = node.dataset.key || ''; }
+      });
+      if (bestKey) setActiveTransCard(bestKey);
+    }
+    const hint = body.querySelector('.para-trans-hint');
+    if (!placed.length) {
+      if (!hint) {
+        body.appendChild(el('div', 'side-placeholder para-trans-hint', '已翻译的段落不在当前章节，滚动到对应段落时会自动对齐显示。'));
+      }
+    } else if (hint) {
+      hint.remove();
+    }
+  }
+
+  // 记录段落所在章节/CFI，供摘要卡在没有加载该章时也能跳转定位
+  function paraLocationOf(block) {
+    try {
+      const view = findViewOfDoc(block.ownerDocument);
+      const href = view?.section?.href || '';
+      let cfi = '';
+      if (view?.contents?.cfiFromNode) {
+        try { cfi = view.contents.cfiFromNode(block) || ''; } catch (_) { cfi = ''; }
+      }
+      let chapter = '';
+      const tocItem = href ? findTocItem(href) : null;
+      if (tocItem?.label) chapter = tocItem.label;
+      if (!chapter) {
+        try {
+          chapter = String($('#chapter-label')?.textContent || '').trim();
+          if (chapter === '尚未打开书籍' || chapter === '正文') chapter = '';
+        } catch (_) { chapter = ''; }
+      }
+      return (href || cfi) ? { href, cfi, chapter } : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // 章节归属：优先用目录项（按章节归组），否则退化为按正文文件归组
+  function chapterInfoForHref(href, fallbackLabel) {
+    const raw = String(href || '').trim();
+    if (!raw) return { key: '__unknown__', label: fallbackLabel || '未分章', order: 999999 };
+    const item = raw ? findTocItem(raw) : null;
+    if (item) {
+      const idx = (state.tocFlat || []).findIndex((t) => t.key === item.key);
+      return { key: item.key, label: item.label || fallbackLabel || '正文', order: idx < 0 ? 99999 : idx };
+    }
+    let order = 999999;
+    try {
+      const spine = state.book?.spine;
+      const len = Number(spine?.length) || 0;
+      for (let i = 0; i < len; i += 1) {
+        const sh = spine.get?.(i)?.href;
+        if (sh && sameTocPath(sh, raw)) { order = 100000 + i; break; }
+      }
+    } catch (_) { /* ignore */ }
+    return { key: `href:${tocPathKey(raw)}`, label: fallbackLabel || '正文', order };
+  }
+
+  function currentChapterInfo() {
+    return chapterInfoForHref(state.currentHref || '', '');
+  }
+
+  // ---- 译文摘要卡：汇总已翻译段落，小卡片点选后可跳回对应原文段落 ----
+  function transCardSummary(entry) {
+    if (entry.status === 'loading') return '正在翻译…';
+    if (entry.status === 'error') return '翻译失败，点此重试';
+    if (entry.status === 'idle') return '未缓存译文，点此翻译';
+    const text = String(entry.result?.text || '').replace(/\s+/g, ' ').trim();
+    return text || '（暂无译文）';
+  }
+
+  function setActiveTransCard(key) {
+    if (state.activeTransCardKey === key) return;
+    state.activeTransCardKey = key || '';
+    document.querySelectorAll('#trans-cards-list .trans-card').forEach((c) => {
+      c.classList.toggle('active', c.dataset.key === state.activeTransCardKey);
+    });
+  }
+
+  function scrollActiveTransCardIntoView() {
+    const list = $('#trans-cards-list');
+    const card = list?.querySelector('.trans-card.active');
+    if (!list || !card) return;
+    const lr = list.getBoundingClientRect();
+    const cr = card.getBoundingClientRect();
+    if (cr.top < lr.top) list.scrollTop -= (lr.top - cr.top) + 4;
+    else if (cr.bottom > lr.bottom) list.scrollTop += (cr.bottom - lr.bottom) + 4;
+  }
+
+  function transCardGroups() {
+    const entries = state.paraEntries || [];
+    const cur = currentChapterInfo();
+    const map = new Map();
+    entries.forEach((entry, idx) => {
+      const info = chapterInfoForHref(entry.loc?.href || '', entry.loc?.chapter || '');
+      let g = map.get(info.key);
+      if (!g) {
+        g = { key: info.key, label: info.label, order: info.order, entries: [], current: false };
+        map.set(info.key, g);
+      } else if (g.label === '正文' && info.label && info.label !== '正文') {
+        g.label = info.label;
+      }
+      g.entries.push({ entry, idx });
+    });
+    const groups = Array.from(map.values());
+    groups.forEach((g) => {
+      g.current = !!cur.key && g.key === cur.key;
+      if (g.current && cur.label && g.label === '正文') g.label = cur.label;
+      if (g.current && cur.label) g.label = cur.label;
+    });
+    groups.sort((x, y) => (x.order - y.order) || String(x.key).localeCompare(String(y.key)));
+    return groups;
+  }
+
+  function toggleTransChapterGroup(key) {
+    if (!key) return;
+    if (state.transOpenChapters.has(key)) state.transOpenChapters.delete(key);
+    else state.transOpenChapters.add(key);
+    renderTransCards();
+  }
+
+  function renderTransCards() {
+    const box = $('#trans-cards');
+    const list = $('#trans-cards-list');
+    if (!box || !list) return;
+    const entries = state.paraEntries || [];
+    const collapsed = !!state.settings.transCardsCollapsed;
+    box.classList.toggle('collapsed', collapsed);
+    const toggle = $('#trans-cards-toggle');
+    if (toggle) {
+      toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      const caret = toggle.querySelector('.tc-caret');
+      if (caret) caret.textContent = collapsed ? '▸' : '▾';
+    }
+    const count = $('#trans-cards-count');
+    if (count) count.textContent = entries.length ? `${entries.length} 段` : '';
+    list.innerHTML = '';
+    if (!entries.length) {
+      list.appendChild(el('div', 'tc-empty', '翻译过的段落会在这里生成可点选的摘要卡，点卡片即可跳回原文对应段落。'));
+      return;
+    }
+    const groups = transCardGroups();
+    groups.forEach((group) => {
+      const isCurrent = !!group.current;
+      const isUnknown = group.key === '__unknown__';
+      const open = isCurrent || isUnknown || state.transOpenChapters.has(group.key);
+      const wrap = el('div', `tc-group${isCurrent ? ' current' : ''}${open ? '' : ' collapsed'}`);
+      wrap.dataset.chapterKey = group.key;
+
+      const head = el(isCurrent || isUnknown ? 'div' : 'button', 'tc-group-head');
+      if (!isCurrent && !isUnknown) head.type = 'button';
+      head.appendChild(el('span', 'tc-group-caret', open || isUnknown ? '▾' : '▸'));
+      head.appendChild(el('span', 'tc-group-label', group.label || '正文'));
+      if (isCurrent) head.appendChild(el('span', 'tc-group-tag', '当前'));
+      head.appendChild(el('span', 'tc-group-count', `${group.entries.length} 段`));
+      if (!isCurrent && !isUnknown) {
+        head.title = open ? '折叠该章节的译文摘要卡' : '展开该章节的译文摘要卡';
+        head.setAttribute('aria-expanded', open ? 'true' : 'false');
+        head.onclick = () => toggleTransChapterGroup(group.key);
+      }
+      wrap.appendChild(head);
+
+      const cardsBox = el('div', 'tc-group-cards');
+      group.entries.forEach(({ entry, idx }) => {
+        const card = el('button', 'trans-card');
+        card.type = 'button';
+        card.dataset.key = entry.key;
+        if (entry.collapsed) card.classList.add('collapsed');
+        if (state.activeTransCardKey === entry.key) card.classList.add('active');
+        const full = transCardSummary(entry);
+        const summary = full.length > 34 ? `${full.slice(0, 34)}…` : full;
+        card.appendChild(el('span', 'tc-idx', String(idx + 1).padStart(2, '0')));
+        card.appendChild(el('span', 'tc-text', summary));
+        card.title = `${entry.collapsed ? '译文已折叠 · ' : ''}${full.slice(0, 220)}\n点击跳到原文对应段落`;
+        card.onclick = () => focusTransEntry(entry.key);
+        cardsBox.appendChild(card);
+      });
+      wrap.appendChild(cardsBox);
+      list.appendChild(wrap);
+    });
+  }
+
+  // 将对应原文段落滚动到阅读区顶部附近
+  function scrollToParaBlock(key) {
+    const block = findParaBlockByKey(key);
+    const c = getContainer();
+    if (!block || !block.isConnected || !c) return false;
+    const frame = block.ownerDocument?.defaultView?.frameElement;
+    if (!frame || !frame.isConnected) return false;
+    let fr;
+    let pr;
+    try {
+      fr = frame.getBoundingClientRect();
+      pr = block.getBoundingClientRect();
+    } catch (_) { return false; }
+    if (!pr.width && !pr.height) return false;
+    const cr = c.getBoundingClientRect();
+    if (isPaginated()) {
+      const delta = Number(state.rendition?.manager?.layout?.delta) || cr.width || 1;
+      const contentX = fr.left - cr.left + (c.scrollLeft || 0) + pr.left;
+      const max = Math.max(0, c.scrollWidth - c.clientWidth);
+      const pageX = Math.floor(Math.max(0, contentX) / delta) * delta;
+      c.scrollLeft = Math.max(0, Math.min(max, pageX));
+    } else {
+      const contentY = fr.top - cr.top + (c.scrollTop || 0) + pr.top;
+      const max = Math.max(0, c.scrollHeight - c.clientHeight);
+      // 目标段落在视口顶部留出约 56px，使右侧对应译文和折叠按钮完整可见
+      c.scrollTop = Math.max(0, Math.min(max, contentY - 56));
+    }
+    scheduleLocationUpdate();
+    scheduleParaLayout();
+    return true;
+  }
+
+  function flashParaBlock(key) {
+    const block = findParaBlockByKey(key);
+    if (!block) return;
+    block.classList.add('epub-para-flash');
+    if (!flashParaBlock._t) flashParaBlock._t = {};
+    clearTimeout(flashParaBlock._t[key]);
+    flashParaBlock._t[key] = setTimeout(() => {
+      try { block.classList.remove('epub-para-flash'); } catch (_) { /* ignore */ }
+    }, 1400);
+  }
+
+  function flashParaEntry(key) {
+    const node = document.querySelector(`#para-trans-body .para-tr[data-key="${key}"]`);
+    if (!node) return;
+    node.classList.remove('flash');
+    void node.offsetWidth;
+    node.classList.add('flash');
+    clearTimeout(flashParaEntry._t);
+    flashParaEntry._t = setTimeout(() => {
+      try { node.classList.remove('flash'); } catch (_) { /* ignore */ }
+    }, 1400);
+  }
+
+  let transFocusToken = 0;
+
+  // 章节未加载时加载目标章节并等待段落出现（连续滚动 / 双页分页都适用）
+  async function jumpToEntryLocation(entry, token) {
+    const loc = entry.loc || {};
+    const targets = [];
+    if (loc.cfi) targets.push(loc.cfi);
+    if (loc.href) targets.push(loc.href);
+    for (const target of targets) {
+      try { await state.rendition.display(target); } catch (_) { /* ignore */ }
+      if (token !== transFocusToken) return false;
+      const deadline = Date.now() + 2600;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 200));
+        if (token !== transFocusToken) return false;
+        allDocs().forEach((doc) => { annotateDoc(doc); refreshParagraphs(doc); });
+        if (scrollToParaBlock(entry.key)) return true;
+      }
+    }
+    return false;
+  }
+
+  // 点摘要卡：展开该段译文（如已折叠），原文滚动到对应段落并短暂高亮
+  async function focusTransEntry(key) {
+    const entry = paraEntryOf(key);
+    if (!entry) return;
+    const token = ++transFocusToken;
+    state.activeTransCardKey = key;
+    const info = chapterInfoForHref(entry.loc?.href || '', entry.loc?.chapter || '');
+    if (info.key && info.key !== '__unknown__') state.transOpenChapters.add(info.key);
+    if (entry.collapsed) {
+      entry.collapsed = false;
+      persistParaEntries();
+      syncParaButtons();
+    }
+    renderParaTransPane();
+    let moved = scrollToParaBlock(key);
+    if (!moved && entry.loc && (entry.loc.cfi || entry.loc.href)) {
+      moved = await jumpToEntryLocation(entry, token);
+      if (token !== transFocusToken) return;
+      allDocs().forEach((doc) => { annotateDoc(doc); refreshParagraphs(doc); });
+      renderParaTransPane();
+      if (moved) {
+        const aligned = scrollToParaBlock(key);
+        if (!aligned) moved = true;
+      }
+    }
+    if (moved) flashParaBlock(key);
+    flashParaEntry(key);
+    scrollActiveTransCardIntoView();
+    if (entry.status !== 'done' && entry.status !== 'loading') {
+      await requestEntryTranslation(entry);
+      if (token === transFocusToken) {
+        flashParaEntry(key);
+        setActiveTransCard(key);
+      }
+      return;
+    }
+    if (!moved) toast('该段落所在位置暂未加载，已展开右侧译文');
+  }
+
+  function renderParaTransPane() {
+    const box = $('#para-trans-body');
+    if (!box) return;
+    const entries = state.paraEntries || [];
+    box.innerHTML = '';
+    if (!entries.length) {
+      box.appendChild(el('div', 'side-placeholder', '点击正文段落末尾的「译」标签，译文会显示在原文右侧，并与原文同步滚动。'));
+      updateTransCount();
+      renderTransCards();
+      return;
+    }
+    entries.forEach((entry) => {
+      const item = el('div', 'para-tr');
+      item.dataset.key = entry.key;
+      if (entry.collapsed) item.classList.add('collapsed');
+
+      const retry = el('button', 'para-tr-retry', '↻');
+      retry.type = 'button';
+      retry.title = `用当前引擎重新翻译本段（${providerLabel()}）`;
+      retry.setAttribute('aria-label', '重新翻译本段');
+      retry.onclick = (e) => {
+        e.stopPropagation();
+        retranslateEntry(entry.key);
+      };
+      item.appendChild(retry);
+
+      const fold = el('button', 'para-tr-fold', '−');
+      fold.type = 'button';
+      fold.title = '折叠本段译文';
+      fold.setAttribute('aria-label', '折叠本段译文');
+      fold.onclick = (e) => {
+        e.stopPropagation();
+        setParaEntryCollapsed(entry.key, true);
+      };
+      item.appendChild(fold);
+
+      const mini = el('button', 'para-tr-mini', '译文已折叠 · 点击展开');
+      mini.type = 'button';
+      mini.onclick = () => setParaEntryCollapsed(entry.key, false);
+      item.appendChild(mini);
+
+      const txt = el('div', 'para-tr-text');
+      if (entry.status === 'loading') {
+        txt.classList.add('loading');
+        txt.textContent = '正在翻译…';
+      } else if (entry.status === 'error') {
+        txt.classList.add('error');
+        txt.textContent = entry.error || '翻译失败，请点击本段「译」重试';
+      } else if (entry.status === 'idle') {
+        txt.classList.add('error');
+        txt.textContent = '译文未缓存，点击本段「译」重新翻译';
+      } else {
+        txt.textContent = entry.result?.text || '';
+      }
+      item.appendChild(txt);
+      box.appendChild(item);
+    });
+    updateTransCount();
+    renderTransCards();
+    layoutParaTrans();
+  }
+
+  // 手动折叠/展开单段译文：只是折叠，不删除；其他段译文保持不变
+  function setParaEntryCollapsed(key, collapsed) {
+    const entry = paraEntryOf(key);
+    if (!entry) return;
+    const next = !!collapsed;
+    if (!!entry.collapsed === next) return;
+    entry.collapsed = next;
+    persistParaEntries();
+    renderParaTransPane();
+    syncParaButtons();
+    if (!next && entry.status !== 'done' && entry.status !== 'loading') {
+      requestEntryTranslation(entry);
+    }
+  }
+
+  // 设置里统一折叠/展开全部译文
+  function setAllTransCollapsed(collapsed) {
+    if (!state.paraEntries || !state.paraEntries.length) {
+      toast('还没有段落译文');
+      return;
+    }
+    state.paraEntries.forEach((e) => { e.collapsed = !!collapsed; });
+    persistParaEntries();
+    renderParaTransPane();
+    syncParaButtons();
+  }
+
+  async function requestEntryTranslation(entry, opts = {}) {
+    if (!entry) return;
+    if (!opts.force) {
+      const saved = savedTranslationOf(entry.text);
+      if (saved) {
+        entry.status = 'done';
+        entry.result = saved;
+        entry.error = '';
+        persistParaEntries();
+        renderParaTransPane();
+        syncParaButtons();
+        return;
+      }
+    }
+    entry.status = 'loading';
+    entry.error = '';
+    renderParaTransPane();
+    const result = await translateCached(entry.text, { force: !!opts.force });
+    if (result && result.text && !result.error) {
+      entry.status = 'done';
+      entry.result = result;
+      entry.error = '';
+      persistParaEntries();
+      saveState();
+    } else {
+      entry.status = 'error';
+      entry.error = result?.error || '翻译失败，请稍后重试';
+    }
+    renderParaTransPane();
+    syncParaButtons();
+  }
+
+  // 使用当前翻译引擎重新翻译某一段（切换在线/本地引擎后可手动刷新个别段落）
+  async function retranslateEntry(key) {
+    const entry = paraEntryOf(key);
+    if (!entry || entry.status === 'loading') return;
+    entry.collapsed = false;
+    await requestEntryTranslation(entry, { force: true });
+    if (entry.status === 'done') flashParaEntry(key);
+  }
+
+  // 展开右侧栏并切到「译文」栏（必要时触发阅读区重排并保持阅读位置）
+  function showTransPanel() {
+    if (!state.settings.rightCollapsed && state.rightTab === 'trans') return false;
+    const anchor = state.currentBookId ? captureReadingAnchor() : null;
+    if (state.settings.rightCollapsed) {
+      state.settings.rightCollapsed = false;
+      saveState();
+    }
+    applyRightTabDom('trans');
+    applyPanelLayout();
+    if (anchor) relayoutAfterPanelToggle(anchor);
+    return true;
+  }
+
+  // 点击段落末尾「译」：首次点击新增一段译文，再次点击折叠/展开该段；不清除其他段落译文
+  async function toggleParagraph(block) {
+    if (!block) return;
+    const text = paragraphText(block);
+    if (!text) return;
+    const key = hashText(text);
+    let entry = paraEntryOf(key);
+    if (entry) {
+      if (!entry.loc) {
+        entry.loc = paraLocationOf(block);
+        persistParaEntries();
+      }
+      const panelVisible = state.rightTab === 'trans' && !state.settings.rightCollapsed;
+      if (!panelVisible) {
+        // 译文已存在但当前不在「译文」栏：先切过去展示，保持该段展开
+        showTransPanel();
+        if (entry.collapsed) {
+          entry.collapsed = false;
+          persistParaEntries();
+        }
+        renderParaTransPane();
+        syncParaButtons();
+        if (entry.status !== 'done' && entry.status !== 'loading') await requestEntryTranslation(entry);
+        return;
+      }
+      const nextCollapsed = !entry.collapsed;
+      entry.collapsed = nextCollapsed;
+      persistParaEntries();
+      renderParaTransPane();
+      syncParaButtons();
+      if (!nextCollapsed && entry.status !== 'done' && entry.status !== 'loading') {
+        await requestEntryTranslation(entry);
+      }
+      return;
+    }
+
+    entry = { key, text, status: 'loading', result: null, error: '', collapsed: false, loc: paraLocationOf(block) };
+    state.paraEntries.push(entry);
+    persistParaEntries();
+
+    showTransPanel();
+    renderParaTransPane();
+    syncParaButtons();
+    await requestEntryTranslation(entry);
+  }
+
+  // ---------------------------------------------------------------- context & position
+  function plainTextOf(block) {
+    if (!block) return '';
+    try {
+      const doc = block.ownerDocument;
+      const walker = doc.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
+        acceptNode(n) {
+          const p = n.parentElement;
+          if (p && p.closest('rt, .epub-gloss, .epub-para-trans, .epub-para-btn, script, style, sup, button')) return NodeFilter.FILTER_REJECT;
+          return NodeFilter.FILTER_ACCEPT;
+        },
+      });
+      let out = '';
+      while (walker.nextNode()) out += `${walker.currentNode.nodeValue} `;
+      return out.replace(/\s+/g, ' ').trim();
+    } catch (_) {
+      return String(block.textContent || '').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  function getContextSentence(node, word) {
+    try {
+      const el = node?.nodeType === 1 ? node : node?.parentElement;
+      const block = el?.closest('p, li, h1, h2, h3, h4, blockquote, div')
+        || el?.parentElement || el?.ownerDocument?.body;
+      const text = plainTextOf(block);
+      const parts = text.match(/[^.!?。！？]+[.!?。！？]*/g) || [text];
+      const found = parts.find((s) => word && s.toLowerCase().includes(word.toLowerCase()));
+      return (found || parts[0] || text).trim().slice(0, 320);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function viewportRectOf(node) {
+    const r = node && typeof node.getBoundingClientRect === 'function'
+      ? node.getBoundingClientRect()
+      : node;
+    if (!r) return null;
+    const ownerFrame = node?.ownerDocument?.defaultView?.frameElement;
+    const f = (ownerFrame && ownerFrame.isConnected ? ownerFrame : getIframe())?.getBoundingClientRect();
+    if (!f) return null;
+    return { left: f.left + r.left, right: f.left + r.right, top: f.top + r.top, bottom: f.top + r.bottom };
+  }
+
+  function paneRect() { return $('#reading-pane').getBoundingClientRect(); }
+
+  function placeFloating(node, pos, gap = 8) {
+    if (!pos) return;
+    const pane = paneRect();
+    const w = node.offsetWidth || 300;
+    const h = node.offsetHeight || 120;
+    let left = pos.left - pane.left;
+    let top = pos.bottom - pane.top + gap;
+    if (left + w > pane.width - 10) left = pane.width - w - 10;
+    if (pos.top - pane.top - h - gap > 0 && top + h > pane.height - 10) {
+      top = pos.top - pane.top - h - gap;
+    }
+    node.style.left = `${Math.max(8, left)}px`;
+    node.style.top = `${Math.max(8, Math.min(top, pane.height - h - 8))}px`;
+  }
+
+  // ---------------------------------------------------------------- word lookup / popover
+  function libreBaseUrl() {
+    return String(state.settings.libreUrl || '').trim() || 'http://127.0.0.1:5000';
+  }
+
+  function translateProvider() {
+    const p = state.settings.translateProvider || 'auto';
+    return ['auto', 'google', 'local'].includes(p) ? p : 'auto';
+  }
+
+  function setTranslateProvider(value) {
+    const v = ['auto', 'google', 'local'].includes(value) ? value : 'auto';
+    if (translateProvider() === v) { syncTranslateUI(); return; }
+    state.settings.translateProvider = v;
+    syncTranslateUI();
+    saveState();
+    const names = { auto: '在线 API（MyMemory → 备用）', google: '在线 API（Google 非官方）', local: '本地引擎（LibreTranslate / Argos）' };
+    toast(`翻译引擎已切换为：${names[v]}`);
+    if (v === 'local') checkLibreStatus({ silent: true });
+  }
+
+  function providerLabel() {
+    const p = translateProvider();
+    return p === 'local' ? '本地引擎' : p === 'google' ? 'Google 备用' : '在线 API';
+  }
+
+  function syncTranslateUI() {
+    const p = translateProvider();
+    const sel = $('#set-translate');
+    if (sel) sel.value = p;
+    const eng = $('#trans-engine');
+    if (eng) eng.value = p;
+    const input = $('#set-libre-url');
+    if (input && document.activeElement !== input) input.value = libreBaseUrl();
+  }
+
+  async function checkLibreStatus(opts = {}) {
+    const statusEl = $('#libre-status');
+    const url = libreBaseUrl();
+    if (statusEl) { statusEl.textContent = '检测中…'; statusEl.className = 'libre-status'; }
+    try {
+      const r = await api(`/api/libre/status?url=${encodeURIComponent(url)}`);
+      if (r && r.ok) {
+        const langs = Array.isArray(r.languages) ? r.languages : [];
+        // LibreTranslate 可能返回 zh 或 zh-Hans / zh-Hant
+        const hasZh = langs.some((c) => /^zh/i.test(String(c || '')));
+        if (statusEl) {
+          statusEl.textContent = hasZh || !langs.length ? '可用' : '已连接（未检测到中文模型）';
+          statusEl.className = `libre-status ${hasZh || !langs.length ? 'ok' : 'err'}`;
+        }
+        if (!opts.silent) toast(hasZh || !langs.length ? '本地引擎可用' : '已连接 LibreTranslate，但未检测到中文（zh）语言包');
+      } else {
+        const msg = r?.error || '无法连接';
+        if (statusEl) { statusEl.textContent = `不可用：${msg}`; statusEl.className = 'libre-status err'; }
+        if (!opts.silent) toast(`本地引擎不可用：${msg}`);
+      }
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (statusEl) { statusEl.textContent = `不可用：${msg}`; statusEl.className = 'libre-status err'; }
+      if (!opts.silent) toast(`本地引擎不可用：${msg}`);
+    }
+  }
+
+  async function translateCached(text, opts = {}) {
+    const q = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!q) return { text: '', source: '' };
+    const provider = translateProvider();
+    if (!opts.force) {
+      const saved = savedTranslationOf(q);
+      if (saved) return saved;
+    }
+    const pendingKey = `${opts.force ? 'force:' : ''}${provider}:${q}`;
+    if (trPending.has(pendingKey)) return trPending.get(pendingKey);
+    const p = (async () => {
+      try {
+        const payload = { q, provider };
+        if (provider === 'local') payload.libreUrl = libreBaseUrl();
+        if (opts.force) payload.force = true;
+        const result = await api('/api/translate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (result && result.text && !result.error) {
+          state.translations[q] = {
+            text: result.text,
+            source: result.source || '',
+            provider,
+            at: Date.now(),
+          };
+          saveState();
+        }
+        return result || { text: '', error: '翻译失败' };
+      } catch (err) {
+        return { text: '', error: err.message || String(err) };
+      } finally {
+        trPending.delete(pendingKey);
+      }
+    })();
+    trPending.set(pendingKey, p);
+    return p;
+  }
+
+  async function fetchPhraseInfo(raw) {
+    const key = wordKey(raw);
+    let info;
+    try {
+      info = await fetchWord(key);
+    } catch (_) {
+      info = { word: key, found: false, sources: [], translation: '', definition: '', phonetic: '' };
+    }
+    if (!info || typeof info !== 'object') info = { word: key, found: false, sources: [] };
+    if (!normalizeMeaning(info.translation)) {
+      const tr = await translateCached(key);
+      if (tr && tr.text) {
+        info = {
+          ...info,
+          word: info.word || key,
+          translation: tr.text,
+          found: true,
+          sources: [...new Set([...(info.sources || []), tr.source || '翻译'])],
+        };
+      }
+    }
+    return info;
+  }
+
+  async function fetchWord(word, force = false) {
+    const key = wordKey(word);
+    if (!force && wordCache.has(key)) return wordCache.get(key);
+    const online = state.settings.onlineDict ? '1' : '0';
+    const info = await api(`/api/dict?q=${encodeURIComponent(key)}&online=${online}`);
+    // 在线词典偶发失败时不要把“未收录”长期缓存，下次点词还能重试
+    if (info.found !== false || !online) wordCache.set(key, info);
+    return info;
+  }
+
+  function tagPills(info) {
+    const pills = [];
+    const tags = String(info.tag || '').split(/\s+/).filter(Boolean);
+    tags.slice(0, 4).forEach((t) => pills.push(TAG_NAMES[t] || t.toUpperCase()));
+    if (Number(info.oxford)) pills.push('牛津3000');
+    if (Number(info.collins)) pills.push(`柯林斯 ${'★'.repeat(Math.min(5, Number(info.collins)))}`);
+    if (Number(info.frq) && Number(info.frq) < 20000) pills.push(`常用词 #${info.frq}`);
+    else if (Number(info.bnc) && Number(info.bnc) < 20000) pills.push(`BNC #${info.bnc}`);
+    if (info.matchType && info.matchType !== 'exact') pills.push('词形还原');
+    return pills;
+  }
+
+  function fillWordCard(pop, info, word, pos, context, opts = {}) {
+    pop.innerHTML = '';
+    const key = wordKey(word);
+    const saved = !!state.vocab[key];
+    const online = info.online || {};
+    const displayWord = info.word || word;
+    const localDefs = String(info.definition || '')
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 6)
+      .map((text) => ({ pos: '', text: text.length > 320 ? `${text.slice(0, 320)}…` : text }));
+    const defs = (online.definitions && online.definitions.length)
+      ? online.definitions
+      : ((info.onlineDefinitions && info.onlineDefinitions.length) ? info.onlineDefinitions : localDefs);
+
+    const head = el('div', 'wp-head');
+    head.appendChild(el('span', 'wp-word', displayWord));
+    pop.appendChild(head);
+
+    // 音标：优先展示在线返回的英美双音标，其次本地音标
+    const phoneRow = el('div', 'wp-phones');
+    const phones = online.phones || {};
+    const accent = state.settings.accent === 'uk' ? 'uk' : 'us';
+    if (phones.us || phones.uk) {
+      if (phones.us) phoneRow.appendChild(el('span', `wp-phone${accent === 'us' ? ' on' : ''}`, `美 /${phones.us}/`));
+      if (phones.uk) phoneRow.appendChild(el('span', `wp-phone${accent === 'uk' ? ' on' : ''}`, `英 /${phones.uk}/`));
+    } else if (info.phonetic) {
+      phoneRow.appendChild(el('span', 'wp-phone on', `/${String(info.phonetic).replace(/^\/+|\/+$/g, '')}/`));
+    }
+    if (phoneRow.childNodes.length) pop.appendChild(phoneRow);
+
+    const pills = tagPills(info);
+    if (pills.length) {
+      const row = el('div', 'wp-tags');
+      pills.forEach((p) => row.appendChild(el('span', 'tag-pill', p)));
+      pop.appendChild(row);
+    }
+
+    const zh = normalizeMeaning(info.translation);
+    if (zh) {
+      pop.appendChild(el('div', 'wp-zh', zh));
+    } else if (defs.length) {
+      pop.appendChild(el('div', 'wp-zh', defs.slice(0, 3).map((d) => `${d.pos ? `${d.pos}. ` : ''}${d.text}`).join('\n')));
+    } else if (info.found === false) {
+      pop.appendChild(el('div', 'wp-empty', `本地词库与在线词典均未收录「${displayWord}」，可在下方在线词典中继续查看。`));
+    } else {
+      pop.appendChild(el('div', 'wp-empty', '暂无释义，可点击下方在线词典查看。'));
+    }
+
+    if (zh && defs.length) {
+      const sec = el('div', 'wp-section');
+      sec.appendChild(el('div', 'wp-label', '英文释义'));
+      const box = el('div', 'wp-en');
+      box.textContent = defs.slice(0, 4).map((d) => `${d.pos ? `${d.pos}. ` : ''}${d.text}`).join('\n');
+      sec.appendChild(box);
+      pop.appendChild(sec);
+    }
+
+    const examples = online.examples || [];
+    if (examples.length) {
+      const sec = el('div', 'wp-section');
+      sec.appendChild(el('div', 'wp-label', '例句'));
+      examples.slice(0, 2).forEach((ex) => {
+        const item = el('div', 'wp-example');
+        item.appendChild(el('div', 'wp-example-en', ex.en));
+        if (ex.zh) item.appendChild(el('div', 'wp-example-zh', ex.zh));
+        sec.appendChild(item);
+      });
+      pop.appendChild(sec);
+    }
+
+    if (online.forms) pop.appendChild(el('div', 'wp-forms', `词形：${online.forms}`));
+    if (context) pop.appendChild(el('div', 'wp-context', context));
+
+    // 释义来源
+    const sourceNames = (info.sources && info.sources.length ? info.sources : [info.source]).filter(Boolean);
+    const sourceRow = el('div', 'wp-source');
+    if (sourceNames.length) sourceRow.appendChild(el('span', '', `释义来源：${sourceNames.join(' · ')}`));
+    pop.appendChild(sourceRow);
+
+    // 在线词典链接（欧路词典 + 其它常用词典）
+    const links = el('div', 'wp-links');
+    const onlineLinks = [
+      ['欧路词典', `https://dict.eudic.net/dicts/en/${encodeURIComponent(displayWord)}`],
+      ['有道词典', `https://dict.youdao.com/result?word=${encodeURIComponent(displayWord)}&lang=en`],
+      ['必应词典', `https://cn.bing.com/dict/search?q=${encodeURIComponent(displayWord)}`],
+    ];
+    for (const [label, href] of onlineLinks) {
+      const a = el('a', '', label);
+      a.href = href;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      links.appendChild(a);
+    }
+    pop.appendChild(links);
+
+    // 拼写相近/在线词典给出的候选词
+    const suggestions = (info.suggestions || []).filter((s) => s && s.toLowerCase() !== key);
+    if (suggestions.length) {
+      const box = el('div', 'wp-suggest');
+      box.appendChild(el('span', '', info.found === false ? '试试：' : '相近词：'));
+      suggestions.slice(0, 5).forEach((s) => {
+        const b = el('button', '', s);
+        b.type = 'button';
+        b.onclick = () => {
+          if (opts.side) showSideLookup(s);
+          else showWordPopover(s, pos, context, { analyze: opts.analyze !== false });
+        };
+        box.appendChild(b);
+      });
+      pop.appendChild(box);
+    }
+
+    const foot = el('div', 'wp-foot');
+    const speakBtn = el('button', 'btn ghost', '朗读');
+    speakBtn.onclick = () => speakWord(info.word || word);
+    foot.appendChild(speakBtn);
+
+    const vocabBtn = el('button', 'btn primary', saved ? '从生词本移除' : '加入生词本');
+    vocabBtn.onclick = async () => {
+      if (saved) {
+        await removeWord(key);
+      } else {
+        let addInfo = info;
+        if (isPhraseKey(key) && !normalizeMeaning(addInfo.translation)) {
+          const tr = await translateCached(key);
+          if (tr && tr.text) addInfo = { ...addInfo, translation: tr.text };
+        }
+        await addWord(key, addInfo, context);
+      }
+      refreshWordViews(key);
+      if (state.sideDict && state.sideDict.key === key) analyzeWord(key, info, context);
+    };
+    foot.appendChild(vocabBtn);
+
+    const copy = el('button', 'btn ghost', '复制释义');
+    copy.onclick = () => {
+      const text = zh || defs.map((d) => d.text).join('\n');
+      navigator.clipboard?.writeText(`${displayWord} ${info.phonetic || online.phonetic || ''}\n${text}`).then(
+        () => toast('释义已复制'), () => toast('复制失败')
+      );
+    };
+    foot.appendChild(copy);
+    pop.appendChild(foot);
+
+    if (!opts.side) {
+      pop.hidden = false;
+      if (pos) placeFloating(pop, pos);
+    }
+  }
+
+  function renderPopover(info, word, pos, context) {
+    const key = wordKey(word);
+    state.popoverState = { info, key, pos, context };
+    fillWordCard($('#word-popover'), info, key, pos, context, { pos, popover: true });
+  }
+
+  function renderSideDict(info, word, context) {
+    const key = wordKey(word);
+    if (!key) return;
+    state.sideDict = { info, key, context };
+    fillWordCard($('#side-dict'), info, key, null, context, { side: true });
+  }
+
+  function refreshWordViews(key) {
+    const k = key || '';
+    const pop = $('#word-popover');
+    if (state.popoverState && !pop.hidden && (!k || state.popoverState.key === k)) {
+      const ps = state.popoverState;
+      renderPopover(ps.info, ps.key, ps.pos, ps.context);
+    }
+    if (state.sideDict && (!k || state.sideDict.key === k)) {
+      const sd = state.sideDict;
+      fillWordCard($('#side-dict'), sd.info, sd.key, null, sd.context, { side: true });
+    }
+  }
+
+  // 阅读区不再弹出词典浮窗（会遮挡正文并干扰双击选词），查词结果统一显示在右侧词典栏
+  async function showWordPopover(word, pos, context, opts = {}) {
+    const key = wordKey(word);
+    if (!key) return;
+    hidePopover();
+    await showSideLookup(word, { phrase: opts.phrase, context, analyze: opts.analyze });
+  }
+
+  async function showSideLookup(raw, opts = {}) {
+    const key = wordKey(raw);
+    if (!key) return;
+    if (state.settings.rightCollapsed) setPanelCollapsed('right', false);
+    switchRightTab('dict');
+    const box = $('#side-dict');
+    box.innerHTML = '';
+    box.appendChild(el('div', 'side-placeholder', `正在查询「${key}」…`));
+    try {
+      const info = (opts.phrase || isPhraseKey(key)) ? await fetchPhraseInfo(key) : await fetchWord(key);
+      renderSideDict(info, key, opts.context || '');
+      if (opts.analyze !== false) analyzeWord(key, info, opts.context || '');
+    } catch (err) {
+      box.innerHTML = '';
+      box.appendChild(el('div', 'side-placeholder', `查询失败：${err.message}`));
+    }
+  }
+
+  function hidePopover() {
+    $('#word-popover').hidden = true;
+    state.popoverWord = '';
+    state.popoverState = null;
+  }
+
+  // ---------------------------------------------------------------- vocabulary
+  async function addWord(key, info, context) {
+    if (state.vocab[key]) return;
+    state.vocab[key] = {
+      word: info.word || key,
+      translation: normalizeMeaning(info.translation || info.definition || '') || '暂无释义',
+      phonetic: info.phonetic || '',
+      context: context || '',
+      bookId: state.currentBookId,
+      cfi: state.currentCfi,
+      addedAt: Date.now(),
+      source: (info.sources || [info.source]).filter(Boolean).join(', '),
+      stage: 0,
+      reps: 0,
+      lapses: 0,
+      dueAt: Date.now() + REVIEW_INTERVALS[0],
+      lastReviewedAt: 0,
+      mastered: false,
+    };
+    vocabVersion += 1;
+    markAllNow();
+    renderVocab();
+    updateReviewBadge();
+    refreshWordViews(key);
+    saveState();
+  }
+
+  async function removeWord(key) {
+    if (!state.vocab[key]) return;
+    delete state.vocab[key];
+    state.selected?.delete?.(key);
+    vocabVersion += 1;
+    unmarkWord(key);
+    renderVocab();
+    updateReviewBadge();
+    refreshWordViews(key);
+    saveState();
+  }
+
+  // 双击正文单词：不在生词本则加入并标注，已在则移出并取消标注
+  async function toggleWord(rawWord, context, pos, opts = {}) {
+    const word = wordKey(rawWord);
+    if (!word) return;
+    if (state.vocab[word]) {
+      await removeWord(word);
+      toast(`已从生词本移除「${word}」`);
+      if (state.popoverWord === word) hidePopover();
+      return;
+    }
+    const phrase = opts.phrase || isPhraseKey(word);
+    if (phrase) {
+      try { speakText(word); } catch (_) { /* ignore */ }
+    } else {
+      // 在用户手势内先发音，再查询并入库（本地词库命中时几乎瞬时完成）
+      speakWord(word);
+    }
+    let info;
+    if (phrase) {
+      info = await fetchPhraseInfo(word);
+    } else {
+      try {
+        info = await fetchWord(word);
+      } catch (err) {
+        info = { word, phonetic: '', translation: '', definition: '', source: '' };
+        console.warn('查词失败，使用占位词条', err);
+      }
+      if (!normalizeMeaning(info.translation)) {
+        try {
+          const tr = await translateCached(word);
+          if (tr && tr.text) {
+            info = { ...info, translation: tr.text, found: true, sources: [...new Set([...(info.sources || []), tr.source || '翻译'])] };
+          }
+        } catch (_) { /* ignore */ }
+      }
+    }
+    await addWord(word, info, context);
+    toast(phrase ? `已加入生词本并标注短语「${word}」` : `已加入生词本并标注「${word}」`);
+    refreshWordViews(word);
+  }
+
+  // 双击后拖动划选短语 → 查询并加入生词本、加下划线与注释（已在生词本则移除）
+  async function togglePhraseFromSelection(rawText, context, pos) {
+    const key = wordKey(rawText);
+    if (!key) return;
+    const words = key.split(' ').filter(Boolean);
+    if (words.length < 2) {
+      await toggleWord(key, context, pos);
+      return;
+    }
+    if (key.length > 120 || words.length > 20) {
+      toast('选中的内容太长，请划选一小段短语');
+      return;
+    }
+    await toggleWord(key, context, pos, { phrase: true });
+  }
+
+  // 批量删除选中的生词
+  async function deleteSelectedWords() {
+    const keys = Array.from(state.selected || []).filter((k) => state.vocab[k]);
+    if (!keys.length) {
+      toast('请先勾选要删除的单词');
+      return;
+    }
+    if (!confirm(`确定删除选中的 ${keys.length} 个生词？正文中的下划线与注释也会一并取消。`)) return;
+    for (const key of keys) {
+      delete state.vocab[key];
+      state.selected.delete(key);
+    }
+    vocabVersion += 1;
+    markAllNow();
+    renderVocab();
+    saveState();
+    toast(`已删除 ${keys.length} 个生词`);
+  }
+
+  function updateVocabBatchUI(shownKeys = shownVocabKeys) {
+    const all = $('#vocab-check-all');
+    const delBtn = $('#btn-del-selected');
+    const count = $('#vocab-selected-count');
+    const selected = Array.from(state.selected || []).filter((k) => state.vocab[k]);
+    if (count) count.textContent = selected.length ? `已选 ${selected.length} 词` : '';
+    if (delBtn) {
+      delBtn.disabled = selected.length === 0;
+      delBtn.textContent = selected.length ? `删除所选 (${selected.length})` : '删除所选';
+    }
+    if (all) {
+      const shown = shownKeys.filter((k) => state.vocab[k]);
+      const selectedShown = shown.filter((k) => state.selected.has(k)).length;
+      all.checked = shown.length > 0 && selectedShown === shown.length;
+      all.indeterminate = selectedShown > 0 && selectedShown < shown.length;
+      all.disabled = shown.length === 0;
+    }
+  }
+
+  function renderVocab() {
+    updateReviewBadge();
+    const list = $('#vocab-list');
+    list.innerHTML = '';
+    const entries = Object.entries(state.vocab).sort((a, b) => (b[1].addedAt || 0) - (a[1].addedAt || 0));
+    const filter = ($('#vocab-search').value || '').trim().toLowerCase();
+    const shown = filter ? entries.filter(([k, v]) => k.includes(filter) || String(v.translation).includes(filter)) : entries;
+    shownVocabKeys = shown.map(([k]) => k);
+    $('#vocab-count').textContent = entries.length;
+    $('#vocab-count-2').textContent = entries.length;
+
+    // 清理已不存在的勾选项
+    Array.from(state.selected || []).forEach((k) => { if (!state.vocab[k]) state.selected.delete(k); });
+    updateVocabBatchUI(shownVocabKeys);
+
+    if (!shown.length) {
+      list.appendChild(el('div', 'vocab-empty', entries.length ? '没有匹配的生词。' : '生词本还是空的。\n在正文中双击单词即可收录。'));
+      return;
+    }
+    for (const [key, v] of shown) {
+      const item = el('div', `vocab-item${state.selected.has(key) ? ' selected' : ''}`);
+
+      const check = el('input', 'vi-check');
+      check.type = 'checkbox';
+      check.checked = state.selected.has(key);
+      check.title = '勾选后可批量删除';
+      check.setAttribute('aria-label', `选择生词 ${v.word || key}`);
+      check.onchange = () => {
+        if (check.checked) state.selected.add(key);
+        else state.selected.delete(key);
+        item.classList.toggle('selected', check.checked);
+        updateVocabBatchUI(shownVocabKeys);
+      };
+      item.appendChild(check);
+
+      const body = el('div', 'vi-body');
+      const head = el('div', 'vi-head');
+      head.appendChild(el('span', 'vi-word', v.word || key));
+      if (v.phonetic) head.appendChild(el('span', 'vi-phonetic', `/${String(v.phonetic).replace(/^\/+|\/+$/g, '')}/`));
+      body.appendChild(head);
+      body.appendChild(el('div', 'vi-zh', normalizeMeaning(v.translation).slice(0, 180)));
+      if (v.context) body.appendChild(el('div', 'vi-context', v.context));
+      const reviewState = reviewStatusOf(v);
+      body.appendChild(el('div', `vi-review${reviewState.due ? ' due' : ''}${reviewState.mastered ? ' mastered' : ''}`, reviewState.text));
+
+      const actions = el('div', 'vi-actions');
+      const speakBtn = el('button', '', '发音');
+      speakBtn.onclick = () => speakWord(v.word || key);
+      const locateBtn = el('button', '', '定位');
+      locateBtn.onclick = () => {
+        if (v.bookId && v.bookId !== state.currentBookId) openBook(v.bookId, v.cfi);
+        else if (v.cfi && state.rendition) state.rendition.display(v.cfi);
+        else toast('该词没有保存阅读位置');
+      };
+      const delBtn = el('button', 'del', '移除');
+      delBtn.onclick = () => removeWord(key);
+      actions.append(speakBtn, locateBtn, delBtn);
+      body.appendChild(actions);
+      item.appendChild(body);
+      list.appendChild(item);
+    }
+  }
+
+  function exportVocab() {
+    const rows = [['word', 'phonetic', 'translation', 'context', 'addedAt', 'book', 'stage', 'reps', 'lapses', 'dueAt', 'mastered']];
+    const bookNames = Object.fromEntries(state.books.map((b) => [b.id, b.name]));
+    Object.entries(state.vocab).forEach(([k, v]) => {
+      rows.push([
+        v.word || k, v.phonetic || '', String(v.translation || '').replace(/\n/g, ' / '),
+        String(v.context || '').replace(/\s+/g, ' '), new Date(v.addedAt || Date.now()).toLocaleString('zh-CN'),
+        bookNames[v.bookId] || '',
+        (Number(v.stage) || 0) + 1, v.reps || 0, v.lapses || 0,
+        v.dueAt ? new Date(v.dueAt).toLocaleString('zh-CN') : '',
+        v.mastered ? '已掌握' : '学习中',
+      ]);
+    });
+    const csv = '\ufeff' + rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\r\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    a.download = `EPUB生词本_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
+  // ---------------------------------------------------------------- review（记忆曲线）
+  function dueWords() {
+    const now = Date.now();
+    return Object.entries(state.vocab)
+      .filter(([, v]) => !v.mastered && (Number(v.dueAt) || (Number(v.addedAt) || 0) + REVIEW_INTERVALS[0]) <= now)
+      .sort((a, b) => (Number(a[1].dueAt) || 0) - (Number(b[1].dueAt) || 0));
+  }
+
+  function unmasteredWords() {
+    return Object.entries(state.vocab).filter(([, v]) => !v.mastered);
+  }
+
+  function formatDue(at) {
+    const diff = Number(at) - Date.now();
+    if (!Number.isFinite(diff) || diff <= 0) return '待复习';
+    const mins = Math.round(diff / 60000);
+    if (mins < 60) return `${mins} 分钟后`;
+    const hours = Math.round(mins / 60);
+    if (hours < 24) return `${hours} 小时后`;
+    return `${Math.round(hours / 24)} 天后`;
+  }
+
+  function reviewStatusOf(v) {
+    if (v.mastered) return { text: '已掌握 · 定期复查', mastered: true, due: false };
+    const due = (Number(v.dueAt) || 0) <= Date.now();
+    const stage = Number(v.stage) || 0;
+    return {
+      text: due ? `待复习 · 第 ${stage + 1} 阶段` : `第 ${stage + 1} 阶段 · ${formatDue(v.dueAt)}复习`,
+      due,
+      mastered: false,
+    };
+  }
+
+  function updateReviewBadge() {
+    const badge = $('#review-count');
+    if (badge) badge.textContent = String(dueWords().length);
+  }
+
+  function rateWord(key, rating) {
+    const v = state.vocab[key];
+    if (!v) return;
+    const now = Date.now();
+    const stage = Math.max(0, Number(v.stage) || 0);
+    let nextStage;
+    let interval;
+    if (rating === 'again') {
+      nextStage = 0;
+      interval = REVIEW_INTERVALS[0];
+      v.lapses = (v.lapses || 0) + 1;
+    } else if (rating === 'hard') {
+      nextStage = Math.max(0, stage - 1);
+      interval = Math.max(REVIEW_INTERVALS[0], REVIEW_INTERVALS[nextStage] * 0.6);
+    } else if (rating === 'easy') {
+      nextStage = Math.min(REVIEW_INTERVALS.length - 1, stage + 2);
+      interval = REVIEW_INTERVALS[nextStage] * 1.4;
+    } else {
+      nextStage = Math.min(REVIEW_INTERVALS.length - 1, stage + 1);
+      interval = REVIEW_INTERVALS[nextStage];
+    }
+    v.stage = nextStage;
+    v.reps = (v.reps || 0) + 1;
+    v.dueAt = now + Math.round(interval);
+    v.lastReviewedAt = now;
+    v.mastered = nextStage >= MASTER_STAGE;
+    if (state.review) state.review.counts[rating] = (state.review.counts[rating] || 0) + 1;
+    renderVocab();
+    saveState();
+  }
+
+  function openReview(mode = 'due') {
+    const pool = mode === 'all' ? unmasteredWords() : dueWords();
+    state.review = { mode, queue: pool.map(([k]) => k), index: 0, revealed: false, counts: {} };
+    $('#review-modal').hidden = false;
+    renderReview();
+  }
+
+  function closeReview() {
+    $('#review-modal').hidden = true;
+    state.review = null;
+    saveState();
+    updateReviewBadge();
+  }
+
+  function renderReview() {
+    const r = state.review;
+    const body = $('#review-body');
+    if (!r || !body) return;
+    body.innerHTML = '';
+    if (!r.queue.length || r.index >= r.queue.length) {
+      finishReview();
+      return;
+    }
+
+    const overview = el('div', 'review-overview');
+    overview.appendChild(el('strong', '', '记忆曲线复习'));
+    const stats = el('div', 'review-stats');
+    stats.appendChild(el('span', '', `待复习 ${dueWords().length} 词`));
+    const values = Object.values(state.vocab);
+    stats.appendChild(el('span', '', `共 ${values.length} 词 · 已掌握 ${values.filter((v) => v.mastered).length}`));
+    overview.appendChild(stats);
+    const prog = el('div', 'review-progress');
+    const fill = el('i');
+    fill.style.width = `${Math.round((r.index / r.queue.length) * 100)}%`;
+    prog.appendChild(fill);
+    overview.appendChild(prog);
+    body.appendChild(overview);
+
+    const key = r.queue[r.index];
+    const v = state.vocab[key] || { word: key, translation: '暂无释义' };
+    const card = el('div', 'review-stage');
+    card.appendChild(el('div', 'rv-word', v.word || key));
+    if (v.phonetic) card.appendChild(el('div', 'rv-phonetic', `/${String(v.phonetic).replace(/^\/+|\/+$/g, '')}/`));
+    const speakBtn = el('button', 'btn ghost', '朗读单词');
+    speakBtn.onclick = () => speakWord(v.word || key);
+    card.appendChild(speakBtn);
+    card.appendChild(el('div', 'rv-hint', `第 ${(Number(v.stage) || 0) + 1} 阶段 · 先回想中文意思，再揭示答案`));
+    if (!r.revealed) {
+      const reveal = el('button', 'btn primary reveal-btn', '显示释义（空格）');
+      reveal.onclick = revealReview;
+      card.appendChild(reveal);
+    }
+    body.appendChild(card);
+
+    if (r.revealed) {
+      const answer = el('div', 'review-answer');
+      answer.appendChild(el('div', 'rv-zh', normalizeMeaning(v.translation) || '暂无释义'));
+      if (v.context) answer.appendChild(el('div', 'rv-context', v.context));
+      body.appendChild(answer);
+      const ratings = el('div', 'review-ratings');
+      Object.entries(RATINGS).forEach(([id, meta]) => {
+        const btn = el('button', `rate-btn ${id}`, meta.label);
+        btn.appendChild(el('small', '', meta.sub));
+        btn.onclick = () => rateAndNext(id);
+        ratings.appendChild(btn);
+      });
+      body.appendChild(ratings);
+    }
+
+    const foot = el('div', 'review-foot');
+    const footLeft = el('div', 'foot-left');
+    footLeft.appendChild(el('span', 'muted', `${r.index + 1} / ${r.queue.length} · 按 1/2/3/4 评级`));
+    const known = el('button', 'review-known-btn', '会了 · 移出生词本');
+    known.title = '已经完全记住这个词，直接从生词本删除，不再复习';
+    known.onclick = removeReviewWord;
+    footLeft.appendChild(known);
+    foot.appendChild(footLeft);
+    const skip = el('button', 'text-btn', '跳过');
+    skip.onclick = skipReview;
+    foot.appendChild(skip);
+    body.appendChild(foot);
+  }
+
+  function revealReview() {
+    const r = state.review;
+    if (!r || r.revealed) return;
+    r.revealed = true;
+    speakWord(state.vocab[r.queue[r.index]]?.word || '');
+    renderReview();
+  }
+
+  // 复习时直接判定「已会」：移出生词本，正文标注同步取消
+  async function removeReviewWord() {
+    const r = state.review;
+    if (!r) return;
+    const key = r.queue[r.index];
+    if (!key) return;
+    await removeWord(key);
+    r.counts.deleted = (r.counts.deleted || 0) + 1;
+    r.index += 1;
+    r.revealed = false;
+    toast(`已掌握，移出生词本「${key}」`);
+    renderReview();
+  }
+
+  function rateAndNext(rating) {
+    const r = state.review;
+    if (!r || !r.revealed) return;
+    rateWord(r.queue[r.index], rating);
+    r.index += 1;
+    r.revealed = false;
+    renderReview();
+  }
+
+  function skipReview() {
+    const r = state.review;
+    if (!r) return;
+    r.index += 1;
+    r.revealed = false;
+    renderReview();
+  }
+
+  function finishReview() {
+    const r = state.review;
+    if (!r) return;
+    const total = Object.values(r.counts || {}).reduce((a, b) => a + b, 0);
+    const body = $('#review-body');
+    body.innerHTML = '';
+    const done = el('div', 'review-empty');
+    done.appendChild(el('div', 'big', '✓'));
+    done.appendChild(el('div', '', r.queue.length
+      ? `本轮完成，共复习 ${total} 词。`
+      : (r.mode === 'all' ? '生词本里没有待复习的单词。' : '今日待复习已全部完成。')));
+    const grid = el('div', 'review-summary-grid');
+    [['again', '不认识'], ['hard', '模糊'], ['good', '认识'], ['easy', '简单']].forEach(([id, label]) => {
+      const box = el('div');
+      box.appendChild(el('b', '', String(r.counts?.[id] || 0)));
+      box.appendChild(el('span', '', label));
+      grid.appendChild(box);
+    });
+    done.appendChild(grid);
+    const unmastered = unmasteredWords().length;
+    done.appendChild(el('div', '', `生词本共 ${Object.keys(state.vocab).length} 词，未掌握 ${unmastered} 词。下次复习时间已按记忆曲线排定。`));
+    const foot = el('div', 'review-foot');
+    if (unmastered) {
+      const allBtn = el('button', 'btn ghost', '复习全部未掌握词');
+      allBtn.onclick = () => openReview('all');
+      foot.appendChild(allBtn);
+    }
+    const close = el('button', 'btn primary', '完成');
+    close.onclick = closeReview;
+    foot.appendChild(close);
+    done.appendChild(foot);
+    body.appendChild(done);
+    updateReviewBadge();
+  }
+
+  // ---------------------------------------------------------------- right sidebar tabs
+  function applyRightTabDom(name) {
+    const tabs = ['dict', 'analysis', 'trans', 'bookmarks', 'vocab', 'settings'];
+    const tab = tabs.includes(name) ? name : 'dict';
+    state.rightTab = tab;
+    document.querySelectorAll('#right-tabs .rtab').forEach((b) => {
+      const on = b.dataset.rtab === tab;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    tabs.forEach((n) => {
+      const pane = document.getElementById(`rpanel-${n}`);
+      if (pane) pane.hidden = n !== tab;
+    });
+    const ws = document.querySelector('.workspace');
+    if (ws) ws.classList.toggle('trans-tab', tab === 'trans');
+    return tab;
+  }
+
+  function switchRightTab(name) {
+    const tabs = ['dict', 'analysis', 'trans', 'bookmarks', 'vocab', 'settings'];
+    const tab = tabs.includes(name) ? name : 'dict';
+    const ws = document.querySelector('.workspace');
+    const prevWide = !!(ws && ws.classList.contains('trans-tab'));
+    const nextWide = tab === 'trans';
+    // 译文栏与其他栏宽度不同：切换前记录阅读位置，避免重排后跳走
+    const anchor = (prevWide !== nextWide && !state.settings.rightCollapsed && state.currentBookId)
+      ? captureReadingAnchor() : null;
+    applyRightTabDom(tab);
+    if (tab === 'settings') applySettings();
+    if (anchor) relayoutAfterPanelToggle(anchor);
+    if (tab === 'trans') {
+      renderParaTransPane();
+      scheduleParaLayout();
+    }
+    if (tab === 'bookmarks') renderBookmarks();
+  }
+
+  // ---------------------------------------------------------------- bookmarks
+  let bookmarkDraft = null;
+  let bookmarkJumpToken = 0;
+
+  function bookmarksOfCurrentBook() {
+    if (!state.currentBookId) return [];
+    return (state.bookmarks || []).filter((b) => b && b.bookId === state.currentBookId);
+  }
+
+  function formatBookmarkTime(ts) {
+    const d = new Date(Number(ts) || Date.now());
+    const p = (n) => String(n).padStart(2, '0');
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
+  function updateBookmarkBadges(bookmarkCount) {
+    const n = bookmarkCount == null ? bookmarksOfCurrentBook().length : bookmarkCount;
+    const badge = $('#bookmark-count-2');
+    if (badge) badge.textContent = String(n);
+    const count = $('#bm-count');
+    if (count) count.textContent = n ? `共 ${n} 条` : '';
+    const addBtn = $('#btn-add-bookmark');
+    if (addBtn) addBtn.disabled = !state.currentBookId;
+    const paneAdd = $('#bm-add-btn');
+    if (paneAdd) paneAdd.disabled = !state.currentBookId;
+  }
+
+  // 记录当前阅读位置的定位信息、所在章节与段落摘要
+  function captureBookmarkSnapshot() {
+    const located = safeCurrentLocation();
+    const anchor = captureReadingAnchor();
+    let excerpt = '';
+    if (anchor) {
+      const hit = locateAnchorRange(anchor);
+      const node = hit?.range?.startContainer;
+      const parent = node?.nodeType === 3 ? node.parentElement : node;
+      const block = parent?.closest?.('p, li, blockquote, h1, h2, h3, h4, h5, h6, dd, figcaption, td');
+      if (block) excerpt = plainTextOf(block).replace(/\s+/g, ' ').trim();
+    }
+    if (!excerpt) excerpt = String(anchor?.text || '').replace(/\s+/g, ' ').trim();
+    if (!excerpt) {
+      const doc = getDoc();
+      excerpt = String(doc?.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    }
+    if (excerpt.length > 150) excerpt = `${excerpt.slice(0, 150)}…`;
+    const cfi = located?.start?.cfi || state.currentCfi || '';
+    const href = located?.start?.href || state.book?.spine?.get?.(located?.start?.index)?.href || anchor?.href || '';
+    let chapter = '';
+    try { chapter = String($('#chapter-label')?.textContent || '').trim(); } catch (_) { /* ignore */ }
+    if (!chapter || chapter === '尚未打开书籍' || chapter === '正文') {
+      const tocItem = href ? findTocItem(href) : null;
+      if (tocItem?.label) chapter = tocItem.label;
+    }
+    return {
+      cfi,
+      href,
+      chapter: chapter || '正文',
+      excerpt,
+      progress: computeProgress(located),
+      anchor: anchor || null,
+    };
+  }
+
+  function closeBookmarkEditor() {
+    bookmarkDraft = null;
+    const ed = $('#bm-editor');
+    if (ed) ed.hidden = true;
+  }
+
+  function openBookmarkEditor(editing, snapshot) {
+    const ed = $('#bm-editor');
+    if (!ed) return;
+    if (!editing && !snapshot) return;
+    bookmarkDraft = { editingId: editing ? editing.id : '', snapshot: snapshot || editing };
+    const snap = snapshot || editing;
+    const loc = $('#bm-editor-loc');
+    if (loc) {
+      const stamp = editing?.createdAt
+        ? ` · 记录于 ${formatBookmarkTime(editing.createdAt)}`
+        : ' · 当前位置';
+      loc.textContent = `${snap.chapter || '正文'} · ${Number(snap.progress) || 0}%${stamp}`;
+    }
+    const ex = $('#bm-editor-excerpt');
+    if (ex) ex.textContent = `“${snap.excerpt || '（此处没有可摘录的文字）'}”`;
+    const input = $('#bm-note-input');
+    if (input) input.value = editing ? (editing.note || '') : '';
+    const hint = $('#bm-editor-hint');
+    if (hint) hint.textContent = editing ? '编辑笔记 · Ctrl + Enter 保存 · Esc 取消' : '简短笔记（可留空）· Ctrl + Enter 保存 · Esc 取消';
+    const save = $('#bm-save');
+    if (save) save.textContent = editing ? '保存修改' : '保存书签';
+    ed.hidden = false;
+    const pane = $('#rpanel-bookmarks');
+    if (pane) pane.scrollTop = 0;
+    setTimeout(() => { try { input?.focus(); } catch (_) { /* ignore */ } }, 30);
+  }
+
+  function saveBookmarkDraft() {
+    if (!bookmarkDraft) return;
+    const input = $('#bm-note-input');
+    const note = String(input?.value || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (bookmarkDraft.editingId) {
+      const bm = (state.bookmarks || []).find((b) => b.id === bookmarkDraft.editingId);
+      if (!bm) { closeBookmarkEditor(); return; }
+      bm.note = note;
+      bm.updatedAt = Date.now();
+      toast(note ? '书签笔记已更新' : '已清空笔记');
+    } else {
+      const snap = bookmarkDraft.snapshot || {};
+      const bm = {
+        id: `bm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        bookId: state.currentBookId,
+        cfi: snap.cfi || '',
+        href: snap.href || '',
+        chapter: snap.chapter || '正文',
+        excerpt: snap.excerpt || '',
+        progress: Number(snap.progress) || 0,
+        anchor: snap.anchor || null,
+        note,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      if (!Array.isArray(state.bookmarks)) state.bookmarks = [];
+      state.bookmarks.unshift(bm);
+      toast('书签已添加');
+    }
+    closeBookmarkEditor();
+    saveState();
+    renderBookmarks();
+  }
+
+  function showBookmarkPanel() {
+    if (!state.settings.rightCollapsed && state.rightTab === 'bookmarks') {
+      renderBookmarks();
+      return false;
+    }
+    const anchor = state.currentBookId ? captureReadingAnchor() : null;
+    if (state.settings.rightCollapsed) {
+      state.settings.rightCollapsed = false;
+      saveState();
+    }
+    applyRightTabDom('bookmarks');
+    applyPanelLayout();
+    if (anchor) relayoutAfterPanelToggle(anchor);
+    renderBookmarks();
+    return true;
+  }
+
+  // 工具栏「＋ 书签」/ 快捷键 Alt+B：先采集当前位置，再在右侧打开书签栏并编辑笔记
+  function beginAddBookmark() {
+    if (!state.currentBookId || !state.book || !state.rendition) {
+      toast('请先打开一本书');
+      return;
+    }
+    const snapshot = captureBookmarkSnapshot();
+    showBookmarkPanel();
+    openBookmarkEditor(null, snapshot);
+  }
+
+  function applyBookmarkAnchor(anchor, token) {
+    if (!anchor || !anchor.text || token !== bookmarkJumpToken) return;
+    pendingAnchor = anchor;
+    anchorTries = 0;
+    applyPendingAnchor();
+  }
+
+  async function jumpToBookmark(bm) {
+    if (!bm || !state.rendition) return;
+    closeBookmarkEditor();
+    const token = ++bookmarkJumpToken;
+    tocJumpToken += 1; // 取消尚未完成的目录对齐
+    hideSelectionToolbar();
+    const panel = $('#translation-panel');
+    if (panel) panel.hidden = true;
+    const target = bm.cfi || bm.href || bm.anchor?.href || '';
+    if (target) {
+      try { await state.rendition.display(target); } catch (_) { /* ignore */ }
+    }
+    if (token !== bookmarkJumpToken) return;
+    if (bm.anchor?.text) {
+      requestAnimationFrame(() => {
+        applyBookmarkAnchor(bm.anchor, token);
+        setTimeout(() => applyBookmarkAnchor(bm.anchor, token), 120);
+        setTimeout(() => applyBookmarkAnchor(bm.anchor, token), 420);
+        setTimeout(() => applyBookmarkAnchor(bm.anchor, token), 800);
+      });
+    }
+    scheduleLocationUpdate();
+    scheduleParaLayout();
+    toast(bm.note ? `已跳到书签：${bm.note.slice(0, 24)}` : '已跳到书签位置');
+    document.querySelectorAll('#bm-list .bm-card').forEach((c) => {
+      c.classList.toggle('current', c.dataset.id === bm.id);
+    });
+  }
+
+  function deleteBookmark(id) {
+    const before = (state.bookmarks || []).length;
+    state.bookmarks = (state.bookmarks || []).filter((b) => b.id !== id);
+    if (state.bookmarks.length === before) return;
+    if (bookmarkDraft?.editingId === id) closeBookmarkEditor();
+    saveState();
+    renderBookmarks();
+    toast('书签已删除');
+  }
+
+  function renderBookmarkCard(bm) {
+    const card = el('article', 'bm-card');
+    card.dataset.id = bm.id || '';
+    card.title = '点击跳转到书签对应位置';
+
+    const top = el('div', 'bm-top');
+    top.appendChild(el('span', 'bm-chapter', `${bm.chapter || '正文'} · ${Number(bm.progress) || 0}%`));
+    top.appendChild(el('span', 'bm-time', formatBookmarkTime(bm.createdAt)));
+    card.appendChild(top);
+
+    if (bm.excerpt) card.appendChild(el('div', 'bm-excerpt', bm.excerpt));
+    if (bm.note) {
+      const noteWrap = el('div', 'bm-note');
+      noteWrap.appendChild(el('span', 'bm-note-tag', '笔记'));
+      noteWrap.appendChild(el('span', 'bm-note-text', bm.note));
+      card.appendChild(noteWrap);
+    }
+
+    const actions = el('div', 'bm-actions');
+    const edit = el('button', 'bm-act-edit', bm.note ? '编辑笔记' : '添加笔记');
+    edit.type = 'button';
+    edit.onclick = (e) => {
+      e.stopPropagation();
+      openBookmarkEditor(bm, bm);
+    };
+    const del = el('button', 'bm-act-del', '删除');
+    del.type = 'button';
+    del.onclick = (e) => {
+      e.stopPropagation();
+      if (del.dataset.armed === '1') { deleteBookmark(bm.id); return; }
+      del.dataset.armed = '1';
+      del.textContent = '再点一次删除';
+      setTimeout(() => {
+        if (del.isConnected && del.dataset.armed === '1') {
+          del.dataset.armed = '';
+          del.textContent = '删除';
+        }
+      }, 2600);
+    };
+    actions.appendChild(edit);
+    actions.appendChild(del);
+    card.appendChild(actions);
+
+    card.onclick = () => jumpToBookmark(bm);
+    return card;
+  }
+
+  function renderBookmarks() {
+    const list = $('#bm-list');
+    if (!list) return;
+    const items = bookmarksOfCurrentBook()
+      .slice()
+      .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+    updateBookmarkBadges(items.length);
+    list.innerHTML = '';
+    if (!state.currentBookId) {
+      list.appendChild(el('div', 'side-placeholder', '打开一本书后，点击工具栏「＋ 书签」或按 Alt + B，即可标记当前读到的地方，并可写一句简短笔记。'));
+      return;
+    }
+    if (!items.length) {
+      list.appendChild(el('div', 'side-placeholder', '还没有书签。\n点击工具栏「＋ 书签」或按 Alt + B，\n可在当前位置添加书签并写下简短笔记；\n点击书签卡片即可跳回对应位置。'));
+      return;
+    }
+    items.forEach((bm) => list.appendChild(renderBookmarkCard(bm)));
+  }
+
+  // ---------------------------------------------------------------- selection & translation
+  function resetSelectionState() {
+    state.selectionText = '';
+    state.selectionPos = null;
+  }
+
+  // 点击空白：关闭所有浮层、清除选区，不做任何查询，恢复纯粹阅读状态
+  function restoreReadingState(doc) {
+    hidePopover();
+    hideSelectionToolbar();
+    const panel = $('#translation-panel');
+    if (panel) panel.hidden = true;
+    try { (doc || getDoc())?.defaultView?.getSelection()?.removeAllRanges(); } catch (_) { /* ignore */ }
+    resetSelectionState();
+  }
+
+  function showSelectionToolbar(pos, text) {
+    state.selectionText = text;
+    state.selectionPos = pos;
+    const bar = $('#selection-toolbar');
+    bar.hidden = false;
+    placeFloating(bar, pos, 6);
+  }
+
+  function hideSelectionToolbar() {
+    $('#selection-toolbar').hidden = true;
+  }
+
+  async function translateSelection(text, pos, opts = {}) {
+    const clean = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return null;
+    const panel = $('#translation-panel');
+    panel.hidden = false;
+    $('#tp-original').textContent = clean;
+    const cached = savedTranslationOf(clean);
+    const hasCached = !!cached;
+    $('#tp-result').textContent = hasCached ? cached.text : '正在翻译…';
+    $('#tp-result').classList.toggle('error', false);
+    $('#tp-source').textContent = hasCached ? `来源：${cached.source || '—'}（缓存）` : '';
+    const place = () => { if (pos && !panel.hidden) placeFloating(panel, pos, 8); };
+    place();
+
+    let result = hasCached ? { ...cached, cached: true } : null;
+    if (!result) {
+      result = await translateCached(clean);
+      if ($('#tp-original').textContent === clean) {
+        $('#tp-result').textContent = result.text || result.error || '翻译失败';
+        $('#tp-result').classList.toggle('error', !result.text || !!result.error);
+        $('#tp-source').textContent = `来源：${result.source || '—'}${result.cached ? '（缓存）' : ''}`;
+        place();
+      }
+    }
+    if (opts.analyze !== false) analyzeText(clean, result);
+    return result;
+  }
+
+  function getSelectionInfo(doc) {
+    try {
+      const win = doc?.defaultView;
+      const sel = win?.getSelection?.();
+      if (!sel || sel.isCollapsed) return null;
+      const text = String(sel.toString() || '').replace(/\s+/g, ' ').trim();
+      if (!text) return null;
+      let pos = null;
+      try { pos = viewportRectOf(sel.getRangeAt(0).getBoundingClientRect()); } catch (_) { /* ignore */ }
+      if (!pos) pos = viewportRectOf(sel.anchorNode?.parentElement);
+      return { text, pos, sel };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function getSelectionContext(doc, sel, text) {
+    try {
+      const node = sel?.anchorNode;
+      const nodeEl = node?.nodeType === 1 ? node : node?.parentElement;
+      const block = nodeEl?.closest?.('p, li, blockquote, h1, h2, h3, h4, div') || nodeEl;
+      const blockText = plainTextOf(block);
+      const probe = String(text || '').toLowerCase().slice(0, 40);
+      const idx = probe ? blockText.toLowerCase().indexOf(probe) : -1;
+      const parts = blockText.match(/[^.!?。！？]+[.!?。！？]*/g) || [blockText];
+      if (idx >= 0) {
+        let acc = 0;
+        for (const part of parts) {
+          if (idx >= acc && idx < acc + part.length + 1) return part.trim().slice(0, 320);
+          acc += part.length;
+        }
+      }
+      const firstWord = String(text || '').toLowerCase().split(/\s+/)[0];
+      const found = parts.find((s) => firstWord && s.toLowerCase().includes(firstWord));
+      return (found || parts[0] || '').trim().slice(0, 320);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function isPhraseQueryCandidate(text) {
+    const clean = String(text || '').trim();
+    if (!clean || clean.length > 120) return false;
+    if (!/^[\p{L}][\p{L}'’\-\s]*$/u.test(clean)) return false;
+    const words = clean.split(/\s+/).filter(Boolean);
+    return words.length >= 1 && words.length <= 8;
+  }
+
+  async function handleSelectionQuery(text, pos) {
+    const clean = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    const token = ++state.selectionToken;
+    state.selectionText = clean;
+    state.selectionPos = pos;
+    showSelectionToolbar(pos, clean);
+    hidePopover();
+    const isPhrase = isPhraseQueryCandidate(clean);
+
+    // 划选只做查询与翻译，绝不加入生词本或改动正文标注
+    if (isPhrase) {
+      switchRightTab('dict');
+      const box = $('#side-dict');
+      box.innerHTML = '';
+      box.appendChild(el('div', 'side-placeholder', `正在查询「${clean}」…`));
+      fetchPhraseInfo(clean).then((info) => {
+        if (state.selectionToken !== token) return;
+        renderSideDict(info, clean, '');
+        analyzeWord(clean, info, '');
+      }).catch(() => {
+        if (state.selectionToken !== token) return;
+        box.innerHTML = '';
+        box.appendChild(el('div', 'side-placeholder', `查询「${clean}」失败，可重试`));
+      });
+    } else {
+      switchRightTab('analysis');
+    }
+    // 翻译面板与精析
+    translateSelection(clean, pos);
+  }
+
+  // 双击后拖动划选短语的判定
+  function detectDoubleDrag(doc, ev, selInfo) {
+    const press = state.pressInfo;
+    const words = selInfo ? selInfo.text.split(/\s+/).filter(Boolean) : [];
+    const moved = press && press.doc === doc
+      ? Math.hypot((ev.clientX || 0) - press.x, (ev.clientY || 0) - press.y)
+      : 0;
+    return !!(press && press.doc === doc && press.detail >= 2 && moved > 6 && words.length >= 2);
+  }
+
+  function handleDocSelection(ev) {
+    const doc = ev?.currentTarget?.nodeType === 9 ? ev.currentTarget : getDoc();
+    if (!doc) return;
+    const selInfo = getSelectionInfo(doc);
+    if (!selInfo) return;
+
+    const words = selInfo.text.split(/\s+/).filter(Boolean);
+
+    // 双击后拖选短语 → 加入生词本并加下划线与注释
+    if (detectDoubleDrag(doc, ev, selInfo)) {
+      ev.preventDefault();
+      state.phraseHandledAt = Date.now();
+      state.ignoreClickUntil = Date.now() + 650;
+      clearTimeout(selectionTimer);
+      hideSelectionToolbar();
+      hidePopover();
+      const context = getSelectionContext(doc, selInfo.sel, selInfo.text);
+      const pos = selInfo.pos;
+      try { doc.defaultView?.getSelection()?.removeAllRanges(); } catch (_) { /* ignore */ }
+      togglePhraseFromSelection(selInfo.text, context, pos);
+      return;
+    }
+
+    // 普通划选（单击并滑动）：只查询并翻译
+    if (words.length < 2 || selInfo.text.length < 2) {
+      hideSelectionToolbar();
+      return;
+    }
+    state.ignoreClickUntil = Date.now() + 450;
+    clearTimeout(selectionTimer);
+    handleSelectionQuery(selInfo.text, selInfo.pos);
+  }
+
+  function wordAtPoint(doc, ev) {
+    let range = null;
+    try {
+      if (doc.caretRangeFromPoint) range = doc.caretRangeFromPoint(ev.clientX, ev.clientY);
+      else if (doc.caretPositionFromPoint) {
+        const p = doc.caretPositionFromPoint(ev.clientX, ev.clientY);
+        if (p) {
+          range = doc.createRange();
+          range.setStart(p.offsetNode, p.offset);
+          range.collapse(true);
+        }
+      }
+    } catch (_) { /* ignore */ }
+    if (!range) return '';
+    const node = range.startContainer;
+    const offset = range.startOffset;
+    if (node.nodeType !== Node.TEXT_NODE) return '';
+    const text = node.textContent || '';
+    const re = /[\p{L}]+(?:['’\-][\p{L}]+)*/gu;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      if (offset < m.index || offset > m.index + m[0].length) continue;
+      // 校验点击坐标确实落在单词字形上，避免点击行尾/段间空白误查相邻单词
+      try {
+        const r = doc.createRange();
+        r.setStart(node, m.index);
+        r.setEnd(node, m.index + m[0].length);
+        const rects = Array.from(r.getClientRects());
+        const hit = rects.some((rect) =>
+          ev.clientX >= rect.left - 1 && ev.clientX <= rect.right + 1 &&
+          ev.clientY >= rect.top - 1 && ev.clientY <= rect.bottom + 1);
+        if (!hit) continue;
+      } catch (_) { /* ignore */ }
+      return m[0];
+    }
+    return '';
+  }
+
+  // 从点击事件解析单词：已标注的词直接取 data-word，普通正文按坐标取词
+  function wordFromEvent(doc, ev) {
+    const target = ev.target?.nodeType === 1 ? ev.target : ev.target?.parentElement;
+    const mark = target?.closest?.('.epub-vocab');
+    if (mark?.dataset?.word) return { word: mark.dataset.word, anchor: mark, target };
+    const word = cleanWord(wordAtPoint(doc, ev));
+    if (word && /^[\p{L}][\p{L}'’-]{0,119}$/u.test(word)) return { word, anchor: target, target };
+    return { word: '', anchor: target, target };
+  }
+
+  // 单击：只查词/发音，不写入生词本；点击空白处关闭浮层并恢复阅读状态
+  function handleDocClick(ev) {
+    const doc = ev.currentTarget?.nodeType === 9 ? ev.currentTarget : getDoc();
+    if (!doc) return;
+    const target = ev.target?.nodeType === 1 ? ev.target : ev.target?.parentElement;
+    if (!target) return;
+
+    // 段落末尾「译」图标：翻译整段
+    const paraBtn = target.closest('.epub-para-btn');
+    if (paraBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      state.ignoreClickUntil = Date.now() + 300;
+      toggleParagraph(paraBtn.closest('p, blockquote'));
+      return;
+    }
+    if (Date.now() < state.ignoreClickUntil) return;
+    if (Date.now() - state.phraseHandledAt < 650) return;
+
+    // 划选了多个词时不把 click 当作查词
+    const selInfo = getSelectionInfo(doc);
+    if (selInfo && selInfo.text.split(/\s+/).filter(Boolean).length >= 2) return;
+    if (ev.detail >= 2) return;
+
+    const { word, anchor } = wordFromEvent(doc, ev);
+    if (!word) {
+      ev.preventDefault();
+      restoreReadingState(doc);
+      return;
+    }
+    ev.preventDefault();
+    hideSelectionToolbar();
+    resetSelectionState();
+    const pos = viewportRectOf(anchor || target);
+    const context = getContextSentence(anchor || target, word);
+    showWordPopover(word, pos, context);
+    speakWord(word);
+  }
+
+  // 双击：加入生词本并添加下划线与行间中文注释；已收录则移出并取消标注；
+  // 若双击后拖动选取一段短语，则对该词组加入生词本并标注
+  function handleDocDblClick(ev) {
+    const doc = ev.currentTarget?.nodeType === 9 ? ev.currentTarget : getDoc();
+    if (!doc) return;
+    if (Date.now() - state.phraseHandledAt < 650 || Date.now() < state.ignoreClickUntil) return;
+    const target = ev.target?.nodeType === 1 ? ev.target : ev.target?.parentElement;
+    if (target?.closest('.epub-para-btn')) return;
+
+    const selInfo = getSelectionInfo(doc);
+    const words = selInfo ? selInfo.text.split(/\s+/).filter(Boolean) : [];
+    if (selInfo && words.length >= 2) {
+      ev.preventDefault();
+      state.phraseHandledAt = Date.now();
+      state.ignoreClickUntil = Date.now() + 650;
+      clearTimeout(selectionTimer);
+      hideSelectionToolbar();
+      hidePopover();
+      const context = getSelectionContext(doc, selInfo.sel, selInfo.text);
+      const pos = selInfo.pos;
+      try { doc.defaultView?.getSelection()?.removeAllRanges(); } catch (_) { /* ignore */ }
+      togglePhraseFromSelection(selInfo.text, context, pos);
+      return;
+    }
+
+    const { word, anchor } = wordFromEvent(doc, ev);
+    if (!word) return;
+    ev.preventDefault();
+    try { doc.defaultView?.getSelection()?.removeAllRanges(); } catch (_) { /* ignore */ }
+    clearTimeout(selectionTimer);
+    hideSelectionToolbar();
+    const pos = viewportRectOf(anchor || target);
+    toggleWord(word, getContextSentence(anchor || target, word), pos);
+  }
+
+  // ---------------------------------------------------------------- 精析
+  function extractKeyWords(text) {
+    const out = [];
+    const seen = new Set();
+    const re = /[\p{L}]+(?:['’\-][\p{L}]+)*/gu;
+    const s = String(text || '');
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      const raw = m[0];
+      const key = raw.replace(/[’‘]/g, "'").toLowerCase();
+      if (key.length < 3) continue;
+      if (EN_STOPWORDS.has(key)) continue;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ key, raw });
+      if (out.length >= 10) break;
+    }
+    return out;
+  }
+
+  async function fetchBatchDefs(keys) {
+    if (!keys.length) return {};
+    try {
+      const data = await api('/api/dict/batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ words: keys }),
+      });
+      return data.results || {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function makeAnalysisWordItem(raw, key, def) {
+    const item = el('div', 'an-word');
+    item.title = '点击在词典栏查看';
+    const head = el('div', 'an-word-head');
+    head.appendChild(el('strong', '', raw));
+    if (def && def.phonetic) head.appendChild(el('span', 'ph', `/${def.phonetic}/`));
+    item.appendChild(head);
+    const zh = def ? normalizeMeaning(def.translation || def.definition || '') : '';
+    item.appendChild(el('div', 'zh', zh ? zh.split('\n').slice(0, 2).join('\n') : '本地词库暂无释义，点击查询在线词典'));
+    item.onclick = () => showSideLookup(key);
+    return item;
+  }
+
+  async function analyzeText(text, translationResult = null) {
+    const clean = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    const box = $('#side-analysis');
+    if (!box) return;
+    const token = ++state.analysisToken;
+    const keyWords = extractKeyWords(clean);
+
+    const build = (res, defs) => {
+      if (token !== state.analysisToken) return;
+      box.innerHTML = '';
+      const sec1 = el('div', 'an-block');
+      sec1.appendChild(el('div', 'an-title', '原文 / 所选内容'));
+      sec1.appendChild(el('div', 'an-original', clean));
+      box.appendChild(sec1);
+
+      const sec2 = el('div', 'an-block');
+      sec2.appendChild(el('div', 'an-title', '中文翻译'));
+      const trEl = el('div', 'an-trans');
+      if (res && res.text) {
+        trEl.textContent = res.text;
+        sec2.appendChild(trEl);
+        sec2.appendChild(el('div', 'wp-source', `来源：${res.source || '—'}${res.cached ? '（缓存）' : ''}`));
+      } else if (res && res.error) {
+        trEl.classList.add('error');
+        trEl.textContent = res.error || '翻译失败';
+        sec2.appendChild(trEl);
+      } else {
+        trEl.classList.add('loading');
+        trEl.textContent = '正在翻译…';
+        sec2.appendChild(trEl);
+      }
+      box.appendChild(sec2);
+
+      const sec3 = el('div', 'an-block');
+      sec3.appendChild(el('div', 'an-title', `重点词汇（${keyWords.length}）`));
+      if (!keyWords.length) {
+        sec3.appendChild(el('div', 'side-placeholder', '没有可分析的英文单词'));
+      } else {
+        keyWords.slice(0, 8).forEach(({ key, raw }) => {
+          sec3.appendChild(makeAnalysisWordItem(raw, key, defs ? defs[key] : null));
+        });
+      }
+      box.appendChild(sec3);
+    };
+
+    build(translationResult, null);
+    let res = translationResult;
+    if (!res) {
+      res = await translateCached(clean);
+      if (token !== state.analysisToken) return;
+      build(res, null);
+    }
+    const defs = await fetchBatchDefs(keyWords.map((x) => x.key));
+    if (token !== state.analysisToken) return;
+    build(res, defs);
+  }
+
+  async function analyzeWord(word, info, context) {
+    const key = wordKey(word);
+    const cleanCtx = String(context || '').replace(/\s+/g, ' ').trim();
+    if (!cleanCtx || cleanCtx.toLowerCase() === key) {
+      await analyzeText(key, null);
+      return;
+    }
+    const box = $('#side-analysis');
+    if (!box) return;
+    const token = ++state.analysisToken;
+
+    const build = (tr, defs) => {
+      if (token !== state.analysisToken) return;
+      box.innerHTML = '';
+      const s1 = el('div', 'an-block');
+      s1.appendChild(el('div', 'an-title', '当前单词'));
+      const head = el('div', 'an-original', `${key}${info?.phonetic ? `  /${String(info.phonetic).replace(/^\/+|\/+$/g, '')}/` : ''}`);
+      s1.appendChild(head);
+      const zh = normalizeMeaning(info?.translation || '');
+      if (zh) s1.appendChild(el('div', 'an-trans', zh));
+      box.appendChild(s1);
+
+      const s2 = el('div', 'an-block');
+      s2.appendChild(el('div', 'an-title', '上下文句子'));
+      s2.appendChild(el('div', 'an-original', cleanCtx));
+      const trEl = el('div', 'an-trans');
+      if (tr && tr.text) {
+        trEl.textContent = tr.text;
+        s2.appendChild(trEl);
+        s2.appendChild(el('div', 'wp-source', `来源：${tr.source || '—'}${tr.cached ? '（缓存）' : ''}`));
+      } else if (tr && tr.error) {
+        trEl.classList.add('error');
+        trEl.textContent = tr.error || '翻译失败';
+        s2.appendChild(trEl);
+      } else {
+        trEl.classList.add('loading');
+        trEl.textContent = '正在翻译…';
+        s2.appendChild(trEl);
+      }
+      box.appendChild(s2);
+
+      const others = extractKeyWords(cleanCtx).filter((x) => x.key !== key).slice(0, 7);
+      const s3 = el('div', 'an-block');
+      s3.appendChild(el('div', 'an-title', '句中的重点词汇'));
+      if (!others.length) s3.appendChild(el('div', 'side-placeholder', '本句没有其他需要关注的生词'));
+      else others.forEach(({ key: k, raw }) => s3.appendChild(makeAnalysisWordItem(raw, k, defs ? defs[k] : null)));
+      box.appendChild(s3);
+    };
+
+    build(null, null);
+    const keys = extractKeyWords(cleanCtx).map((x) => x.key);
+    const [tr, defs] = await Promise.all([translateCached(cleanCtx), fetchBatchDefs(keys)]);
+    if (token !== state.analysisToken) return;
+    build(tr, defs);
+  }
+
+  // ---------------------------------------------------------------- books / navigation
+  function openShelf() {
+    state.shelfOpen = true;
+    restoreReadingState();
+    document.body.classList.add('shelf-open');
+    $('#shelf-page').hidden = false;
+    $('#shelf-close').textContent = state.currentBookId ? '继续阅读' : '返回阅读';
+    renderShelf();
+  }
+
+  function closeShelf() {
+    state.shelfOpen = false;
+    document.body.classList.remove('shelf-open');
+    $('#shelf-page').hidden = true;
+  }
+
+  function renderShelf() {
+    const grid = $('#shelf-grid');
+    const empty = $('#shelf-empty');
+    const countEl = $('#book-count');
+    if (!grid || !empty) return;
+    const keyword = String($('#shelf-filter')?.value || '').trim().toLowerCase();
+    const list = state.books.filter((b) => !keyword || String(b.name || '').toLowerCase().includes(keyword));
+    countEl.textContent = keyword
+      ? `${list.length} / ${state.books.length} 本`
+      : `${state.books.length} 本`;
+    grid.innerHTML = '';
+
+    const noBooks = state.books.length === 0;
+    const noMatch = !!keyword && !list.length && !noBooks;
+    empty.hidden = !(noBooks || noMatch);
+    if (noBooks || noMatch) {
+      empty.querySelector('h2').textContent = noBooks ? '书架还是空的' : '没有匹配的书';
+      empty.querySelector('p').textContent = noBooks ? '导入本地 EPUB 英文书，开始沉浸式精读。' : '换个关键词试试。';
+      empty.querySelector('button').hidden = !noBooks;
+    }
+    if (!list.length) return;
+
+    for (const b of list) {
+      const active = b.id === state.currentBookId;
+      const card = el('div', `shelf-card${active ? ' active' : ''}`);
+      card.title = `打开《${b.name || '未命名'}》`;
+
+      const cover = el('div', 'shelf-cover');
+      cover.appendChild(el('span', 'shelf-cover-letter', (b.name || 'E').trim().slice(0, 1).toUpperCase() || 'E'));
+      cover.appendChild(el('span', 'shelf-cover-title', b.name || '未命名'));
+      if (active) cover.appendChild(el('span', 'shelf-card-badge', '在读'));
+      card.appendChild(cover);
+
+      const del = el('button', 'shelf-card-del', '×');
+      del.type = 'button';
+      del.title = '从书架移除';
+      del.onclick = async (e) => {
+        e.stopPropagation();
+        if (!confirm(`确定从书架移除《${b.name}》？书籍文件也会删除。`)) return;
+        await api(`/api/books/${b.id}`, { method: 'DELETE' });
+        state.books = state.books.filter((x) => x.id !== b.id);
+        if (state.currentBookId === b.id) {
+          state.book?.destroy();
+          state.book = null;
+          state.rendition = null;
+          state.currentBookId = '';
+          state.paraEntries = [];
+          state.bookmarks = (state.bookmarks || []).filter((bm) => bm.bookId !== b.id);
+          closeBookmarkEditor();
+          try { localStorage.removeItem(paraStorageKey(b.id)); } catch (_) { /* ignore */ }
+          renderParaTransPane();
+          renderBookmarks();
+          state.toc = [];
+          $('#viewer').innerHTML = '';
+          $('#empty-state').hidden = false;
+          $('#toc-book-name').textContent = '未打开书籍';
+          $('#chapter-label').textContent = '尚未打开书籍';
+          $('#status-book').textContent = '未打开书籍';
+          $('#status-progress').textContent = '阅读进度 0%';
+          renderToc();
+        }
+        renderShelf();
+        saveState();
+      };
+      card.appendChild(del);
+
+      card.appendChild(el('div', 'shelf-card-name', b.name || '未命名'));
+      const progress = Math.max(0, Math.min(100, Number(b.progress) || 0));
+      card.appendChild(el(
+        'div',
+        'shelf-card-meta',
+        `${Math.round((b.size || 0) / 1024)} KB · ${progress ? `已读 ${progress}%` : '未开始'}`
+      ));
+      const bar = el('div', 'shelf-progress');
+      const fill = el('i');
+      fill.style.width = `${progress}%`;
+      bar.appendChild(fill);
+      card.appendChild(bar);
+
+      card.onclick = () => openBook(b.id);
+      grid.appendChild(card);
+    }
+  }
+
+  function normalizeTocHref(raw) {
+    let v = String(raw || '').trim();
+    if (!v) return '';
+    v = v.replace(/^\.\//, '').replace(/^\/+/, '');
+    try { v = decodeURIComponent(v); } catch (_) { /* ignore */ }
+    return v;
+  }
+
+  function tocBaseHref(raw) {
+    let v = String(raw || '').split('#')[0].split('/').pop().toLowerCase();
+    try { v = decodeURIComponent(v); } catch (_) { /* ignore */ }
+    // calibre 拆分后的同一章可能叫 xxx_split_001.html，目录指向 xxx_split_000.html
+    return v.replace(/_split_\d+(?=\.)/, '');
+  }
+
+  // 把 epub.js 的嵌套目录（subitems）整理成树 + 前序扁平索引
+  function buildTocIndex() {
+    state.tocCollapsed = new Set();
+    state.tocTree = [];
+    state.tocFlat = [];
+    state.activeTocKey = '';
+    const walk = (items, depth, prefix, parentKeys) => {
+      const out = [];
+      (Array.isArray(items) ? items : []).forEach((item, idx) => {
+        if (!item) return;
+        const key = `${prefix}${idx}`;
+        const label = String(item.label || '').replace(/\s+/g, ' ').trim() || '未命名章节';
+        const href = typeof item.href === 'string' ? item.href : '';
+        const subitems = Array.isArray(item.subitems) ? item.subitems : [];
+        const node = { key, label, href, depth, parentKeys, children: [] };
+        out.push(node);
+        state.tocFlat.push(node);
+        if (subitems.length) {
+          node.children = walk(subitems, depth + 1, `${key}-`, [...parentKeys, key]);
+        }
+      });
+      return out;
+    };
+    state.tocTree = walk(state.toc, 0, '', []);
+  }
+
+  function renderToc() {
+    const box = $('#toc-list');
+    if (!box) return;
+    if (state._tocBuiltFrom !== state.toc) {
+      state._tocBuiltFrom = state.toc;
+      buildTocIndex();
+    }
+    const keepScroll = box.scrollTop;
+    box.innerHTML = '';
+    if (!state.tocFlat.length) {
+      box.appendChild(el('div', 'vocab-empty', '暂无目录'));
+      return;
+    }
+    const renderNodes = (nodes, container) => {
+      nodes.forEach((node) => {
+        const wrap = el('div', 'toc-node');
+        const row = el('div', 'toc-row');
+        row.style.setProperty('--toc-depth', String(node.depth));
+        const hasKids = node.children.length > 0;
+
+        if (hasKids) {
+          const collapsed = state.tocCollapsed.has(node.key);
+          const toggle = el('button', 'toc-toggle', collapsed ? '▸' : '▾');
+          toggle.type = 'button';
+          toggle.title = collapsed ? '展开子目录' : '折叠子目录';
+          toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+          toggle.setAttribute('aria-label', collapsed ? '展开子目录' : '折叠子目录');
+          toggle.onclick = (ev) => {
+            ev.stopPropagation();
+            const top = box.scrollTop;
+            if (state.tocCollapsed.has(node.key)) state.tocCollapsed.delete(node.key);
+            else state.tocCollapsed.add(node.key);
+            renderToc();
+            box.scrollTop = top;
+          };
+          row.appendChild(toggle);
+        } else {
+          const leaf = el('span', 'toc-toggle toc-toggle-leaf');
+          leaf.setAttribute('aria-hidden', 'true');
+          row.appendChild(leaf);
+        }
+
+        const btn = el('button', `toc-item${state.activeTocKey === node.key ? ' active' : ''}`, node.label);
+        btn.type = 'button';
+        btn.title = node.label;
+        btn.dataset.key = node.key;
+        btn.dataset.href = node.href || '';
+        btn.onclick = () => {
+          if (!node.href || !state.rendition) return;
+          state.activeTocKey = node.key;
+          state.tocPinKey = node.key;
+          state.tocPinUntil = Date.now() + 4000;
+          $('#chapter-label').textContent = node.label;
+          box.querySelectorAll('.toc-item').forEach((x) => {
+            x.classList.toggle('active', x.dataset.key === node.key);
+          });
+          jumpToToc(node);
+        };
+        row.appendChild(btn);
+        wrap.appendChild(row);
+
+        if (hasKids && !state.tocCollapsed.has(node.key)) {
+          const kids = el('div', 'toc-children');
+          renderNodes(node.children, kids);
+          wrap.appendChild(kids);
+        }
+        container.appendChild(wrap);
+      });
+    };
+    const tree = el('div', 'toc-tree');
+    renderNodes(state.tocTree, tree);
+    box.appendChild(tree);
+    box.scrollTop = keepScroll;
+  }
+
+  function safeCurrentLocation() {
+    try {
+      return state.rendition?.currentLocation?.() || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function getContainer() {
+    return document.querySelector('#viewer .epub-container');
+  }
+
+  // 目录跳转：epub.js 连续滚动模式对 display(href) 的定位有偏移，这里按目标章节/锚点自行精确对齐
+  function tocPathKey(raw) {
+    let v = String(raw || '').split('#')[0].split('?')[0].replace(/\\/g, '/');
+    v = v.replace(/^\.\//, '').replace(/^\/+/, '');
+    try { v = decodeURIComponent(v); } catch (_) { /* ignore */ }
+    return v.toLowerCase();
+  }
+
+  function sameTocPath(a, b) {
+    const x = tocPathKey(a);
+    const y = tocPathKey(b);
+    if (!x || !y) return false;
+    if (x === y) return true;
+    return x.endsWith(`/${y}`) || y.endsWith(`/${x}`);
+  }
+
+  function findViewForHref(href) {
+    const m = state.rendition?.manager;
+    const views = m?.views?.all?.() || m?.views?._views || [];
+    return views.find((v) => v?.section && sameTocPath(v.section.href, href)) || null;
+  }
+
+  function tocTargetNode(doc, href) {
+    if (!doc || !doc.body) return null;
+    const hashAt = String(href || '').indexOf('#');
+    if (hashAt >= 0) {
+      let frag = String(href).slice(hashAt + 1);
+      try { frag = decodeURIComponent(frag); } catch (_) { /* ignore */ }
+      if (frag) {
+        let el = null;
+        try { el = doc.getElementById(frag); } catch (_) { /* ignore */ }
+        if (!el) { try { el = doc.getElementsByName(frag)[0] || null; } catch (_) { /* ignore */ } }
+        if (!el) {
+          try {
+            const escaped = frag.replace(/["\\]/g, '\\$&');
+            el = doc.querySelector(`[id="${escaped}"], [name="${escaped}"]`);
+          } catch (_) { /* ignore */ }
+        }
+        if (el) return el;
+      }
+    }
+    const kids = Array.from(doc.body.children || []);
+    for (const n of kids) {
+      if (!n || n.nodeType !== 1) continue;
+      if (/^(SCRIPT|STYLE|LINK|META)$/i.test(n.tagName)) continue;
+      const text = (n.textContent || '').trim();
+      if (text || /^(IMG|SVG|FIGURE|TABLE)$/i.test(n.tagName)) return n;
+    }
+    return doc.body;
+  }
+
+  function alignToTocTarget(href) {
+    const view = findViewForHref(href);
+    const doc = view?.contents?.document;
+    if (!doc || !doc.body) return false;
+    const frame = doc.defaultView?.frameElement;
+    const c = getContainer();
+    if (!frame || !frame.isConnected || !c) return false;
+    const target = tocTargetNode(doc, href);
+    if (!target) return false;
+    let fr;
+    let tr;
+    try {
+      fr = frame.getBoundingClientRect();
+      tr = target.getBoundingClientRect();
+    } catch (_) { return false; }
+    if (!fr || !tr || (!tr.width && !tr.height)) return false;
+    const cr = c.getBoundingClientRect();
+    if (isPaginated()) {
+      const delta = Number(state.rendition?.manager?.layout?.delta) || cr.width || 1;
+      const contentX = fr.left - cr.left + (c.scrollLeft || 0) + tr.left;
+      const max = Math.max(0, c.scrollWidth - c.clientWidth);
+      const pageX = Math.floor(Math.max(0, contentX) / delta) * delta;
+      c.scrollLeft = Math.max(0, Math.min(max, pageX));
+    } else {
+      // 目标在容器内容中的纵坐标：让目标顶部停在阅读区顶部下方 10px
+      const delta = (fr.top + tr.top) - (cr.top + 10);
+      const max = Math.max(0, c.scrollHeight - c.clientHeight);
+      c.scrollTop = Math.max(0, Math.min(max, (c.scrollTop || 0) + delta));
+    }
+    scheduleLocationUpdate();
+    return true;
+  }
+
+  async function jumpToToc(node) {
+    if (!state.rendition || !node?.href) return;
+    const href = node.href;
+    const token = ++tocJumpToken;
+    hideSelectionToolbar();
+    const panel = $('#translation-panel');
+    if (panel) panel.hidden = true;
+    try { await state.rendition.display(href); } catch (_) { /* ignore */ }
+    if (token !== tocJumpToken) return;
+    const apply = () => {
+      if (token !== tocJumpToken) return;
+      alignToTocTarget(href);
+    };
+    requestAnimationFrame(() => {
+      apply();
+      setTimeout(apply, 120);
+      setTimeout(apply, 420);
+      setTimeout(apply, 800);
+    });
+  }
+
+  function findTocItem(href) {
+    const norm = normalizeTocHref(href);
+    if (!norm) return null;
+    const flat = state.tocFlat || [];
+    const exact = flat.find((t) => t.href && normalizeTocHref(t.href) === norm);
+    if (exact) return exact;
+    const normBase = tocBaseHref(norm);
+    if (!normBase) return null;
+    return flat.find((t) => t.href && tocBaseHref(t.href) === normBase)
+      || flat.find((t) => t.href && norm.includes(normalizeTocHref(t.href).split('#')[0]))
+      || null;
+  }
+
+  function computeProgress(loc) {
+    // epub.js 未预先生成 locations 时 percentage 不可靠，按「脊柱章节 + 章节内位置」计算
+    const book = state.book;
+    const container = getContainer();
+    const idx = Number(loc?.start?.index);
+    const spineLen = Number(book?.spine?.length);
+    if (Number.isFinite(idx) && spineLen > 0) {
+      let frac = 0;
+      if (container) {
+        const views = state.rendition?.manager?.views?.all?.() || [];
+        const view = views.find((v) => v?.section?.index === idx);
+        if (view) {
+          try {
+            const vr = view.position();
+            const cr = container.getBoundingClientRect();
+            if (state.rendition?.manager?.isPaginated) {
+              // 分页/双页模式：横向卷动，用视口中心落在本章的横向比例估算
+              const vw = vr.width || view.width || 1;
+              const offsetLeft = vr.left - cr.left + (container.scrollLeft || 0);
+              const rel = ((container.scrollLeft || 0) + (container.clientWidth || 0) / 2 - offsetLeft) / vw;
+              frac = Math.max(0, Math.min(1, rel));
+            } else {
+              const offsetTop = vr.top - cr.top + container.scrollTop;
+              const vh = vr.height || view.height?.() || 1;
+              const rel = (container.scrollTop + container.clientHeight * 0.5 - offsetTop) / vh;
+              frac = Math.max(0, Math.min(1, rel));
+            }
+          } catch (_) { /* ignore */ }
+        } else if (state.rendition?.manager?.isPaginated) {
+          frac = 0;
+        } else {
+          const maxY = (container.scrollHeight || 0) - (container.clientHeight || 0);
+          if (maxY > 0) frac = Math.max(0, Math.min(1, container.scrollTop / maxY));
+        }
+      }
+      return Math.max(0, Math.min(100, Math.round(((idx + frac) / spineLen) * 100)));
+    }
+    const percentage = loc?.start?.percentage;
+    if (percentage != null && Number.isFinite(Number(percentage))) {
+      return Math.round(Math.max(0, Math.min(1, Number(percentage))) * 100);
+    }
+    if (container) {
+      const maxY = (container.scrollHeight || 0) - (container.clientHeight || 0);
+      if (maxY > 0) return Math.min(100, Math.round((container.scrollTop / maxY) * 100));
+    }
+    return 0;
+  }
+
+  // 更新阅读进度与章节信息；仅在位置事件/渲染完成时调用，避免滚动中频繁计算 CFI
+  function updateLocation(loc) {
+    const located = loc || safeCurrentLocation();
+    const pct = computeProgress(located);
+    lastLocation = located || lastLocation;
+    $('#status-progress').textContent = `阅读进度 ${pct}%`;
+    if (!located) return;
+    state.currentCfi = located.start?.cfi || '';
+    const href = located.start?.href || state.book?.spine?.get?.(located.start?.index)?.href || '';
+    if (href) {
+      state.currentHref = href;
+      const chap = chapterInfoForHref(href);
+      if (chap.key !== state.currentChapterKey) {
+        state.currentChapterKey = chap.key;
+        if (state.paraEntries && state.paraEntries.length) renderTransCards();
+      }
+      // 点击目录后的短时间内保持所点目录项为当前章节（短小的 PART 分节页用自动定位会被相邻章覆盖）
+      if (state.tocPinKey && Date.now() < state.tocPinUntil) {
+        const pinned = state.tocFlat.find((t) => t.key === state.tocPinKey);
+        if (pinned && $('#chapter-label').textContent !== pinned.label) {
+          $('#chapter-label').textContent = pinned.label;
+        }
+      } else {
+        state.tocPinKey = '';
+        const tocItem = findTocItem(href);
+        const label = tocItem?.label || (located.start?.chapter || '正文');
+        if ($('#chapter-label').textContent !== label) $('#chapter-label').textContent = label;
+        if (tocItem) {
+          const prevKey = state.activeTocKey;
+          state.activeTocKey = tocItem.key;
+          let reopened = false;
+          // 当前章节变化时，自动展开它所在的各级父目录
+          if (prevKey !== tocItem.key) {
+            tocItem.parentKeys.forEach((k) => {
+              if (state.tocCollapsed.has(k)) {
+                state.tocCollapsed.delete(k);
+                reopened = true;
+              }
+            });
+            if (reopened) renderToc();
+          }
+          $('#toc-list').querySelectorAll('.toc-item').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.key === tocItem.key);
+          });
+          if (prevKey !== tocItem.key) {
+            const active = $('#toc-list').querySelector('.toc-item.active');
+            if (active) {
+              try { active.scrollIntoView({ block: 'nearest' }); } catch (_) { /* ignore */ }
+            }
+          }
+        }
+      }
+    }
+    clearTimeout(progressTimer);
+    progressTimer = setTimeout(() => {
+      if (!state.currentBookId) return;
+      const book = state.books.find((b) => b.id === state.currentBookId);
+      if (!book) return;
+      book.cfi = state.currentCfi;
+      book.progress = pct;
+      api(`/api/books/${book.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cfi: book.cfi, progress: pct }),
+      }).catch(() => {});
+    }, 1000);
+  }
+
+  function scheduleLocationUpdate() {
+    clearTimeout(relocateTimer);
+    relocateTimer = setTimeout(() => updateLocation(), 140);
+  }
+
+  function pageStep() {
+    const c = getContainer();
+    return Math.max(240, Math.round((c?.clientHeight || 600) * 0.86));
+  }
+
+  function scrollContainerBy(delta) {
+    const c = getContainer();
+    if (!c || !delta) return;
+    const max = Math.max(0, c.scrollHeight - c.clientHeight);
+    const next = Math.max(0, Math.min(max, c.scrollTop + delta));
+    if (next === c.scrollTop) return;
+    c.scrollTop = next;
+  }
+
+  // 已滚到当前已加载内容的边缘：触发连续管理器加载下一段，并继续翻一屏
+  function nudgeBoundary(dir) {
+    clearTimeout(boundaryTimer);
+    boundaryTimer = setTimeout(() => {
+      try { state.rendition?.manager?.check?.(); } catch (_) { /* ignore */ }
+      setTimeout(() => {
+        const c = getContainer();
+        if (!c) return;
+        scrollContainerBy(dir * pageStep());
+        scheduleLocationUpdate();
+      }, 160);
+    }, 35);
+  }
+
+  function isPaginated() {
+    return !!(state.rendition?.manager?.isPaginated || state.settings.twoPage);
+  }
+
+  // 键盘 / 按钮翻页：连续滚动模式按一屏高度滚动；双页模式交给 epub.js 整页翻页
+  function turnPage(dir) {
+    if (isPaginated()) {
+      if (!state.rendition || !state.book) return;
+      hideSelectionToolbar();
+      $('#translation-panel').hidden = true;
+      try {
+        const p = dir > 0 ? state.rendition.next() : state.rendition.prev();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (_) { /* ignore */ }
+      scheduleLocationUpdate();
+      return;
+    }
+    const c = getContainer();
+    if (!c) return;
+    const before = c.scrollTop;
+    scrollContainerBy(dir * pageStep());
+    if (c.scrollTop === before) {
+      nudgeBoundary(dir);
+      return;
+    }
+    hideSelectionToolbar();
+    $('#translation-panel').hidden = true;
+    scheduleLocationUpdate();
+  }
+
+  // Alt + B：在当前位置新增书签（父页面与正文 iframe 内都生效）
+  function handleBookmarkShortcut(e) {
+    if (!e.altKey || e.ctrlKey || e.metaKey) return false;
+    if (e.key !== 'b' && e.key !== 'B') return false;
+    e.preventDefault();
+    beginAddBookmark();
+    return true;
+  }
+
+  function handleKeyNav(e) {
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return false;
+    const target = e.target;
+    const tag = String(target?.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) return false;
+    if (!$('#review-modal').hidden && state.review) return false;
+    if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+      e.preventDefault();
+      turnPage(1);
+      return true;
+    }
+    if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+      e.preventDefault();
+      turnPage(-1);
+      return true;
+    }
+    if (e.key === ' ') {
+      if (tag === 'button' || tag === 'a') return false;
+      e.preventDefault();
+      turnPage(e.shiftKey ? -1 : 1);
+      return true;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (isPaginated()) turnPage(1);
+      else scrollContainerBy(pageStep() * 0.35);
+      return true;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (isPaginated()) turnPage(-1);
+      else scrollContainerBy(-pageStep() * 0.35);
+      return true;
+    }
+    return false;
+  }
+
+  // 纵向连续滚动：滚轮/两指滑动直接驱动外层滚动容器
+  function handleDocWheel(ev) {
+    if (ev.ctrlKey) return; // 触控板捏合缩放交给浏览器
+    if (isPaginated()) {
+      const unitP = ev.deltaMode === 1 ? 24 : (ev.deltaMode === 2 ? 300 : 1);
+      const delta = (Math.abs(ev.deltaY) >= Math.abs(ev.deltaX) ? ev.deltaY : ev.deltaX) * unitP;
+      if (!delta) return;
+      ev.preventDefault();
+      const now = Date.now();
+      if (now < wheelLockUntil) return;
+      wheelAcc += delta;
+      clearTimeout(wheelResetTimer);
+      wheelResetTimer = setTimeout(() => { wheelAcc = 0; }, 160);
+      if (Math.abs(wheelAcc) >= 36) {
+        const dir = wheelAcc > 0 ? 1 : -1;
+        wheelAcc = 0;
+        wheelLockUntil = now + 320;
+        turnPage(dir);
+      }
+      return;
+    }
+    const container = getContainer();
+    if (!container) return;
+    const maxY = (container.scrollHeight || 0) - (container.clientHeight || 0);
+    if (maxY <= 4) return;
+    const unit = ev.deltaMode === 1 ? 24 : (ev.deltaMode === 2 ? container.clientHeight : 1);
+    // 纵向滚动优先；纯横向手势也映射为上下滚动
+    const deltaY = (Math.abs(ev.deltaY) >= Math.abs(ev.deltaX) ? ev.deltaY : ev.deltaX) * unit;
+    if (!deltaY) return;
+    ev.preventDefault();
+    const before = container.scrollTop;
+    container.scrollTop = Math.max(0, Math.min(maxY, before + deltaY));
+    if (deltaY > 0 && container.scrollTop === before && before >= maxY - 1) {
+      // 已到当前已加载内容的底部：触发加载下一章
+      clearTimeout(boundaryLoadTimer);
+      boundaryLoadTimer = setTimeout(() => {
+        try { state.rendition?.manager?.check?.(); } catch (_) { /* ignore */ }
+      }, 60);
+    }
+    scheduleLocationUpdate();
+  }
+
+  // 鼠标停在译文栏上滚动：同样驱动原文滚动，使原文与译文同步
+  function handleTransWheel(ev) {
+    if (ev.ctrlKey) return;
+    if (!$('#rpanel-trans') || $('#rpanel-trans').hidden) return;
+    const unitP = ev.deltaMode === 1 ? 24 : (ev.deltaMode === 2 ? 300 : 1);
+    const delta = (Math.abs(ev.deltaY) >= Math.abs(ev.deltaX) ? ev.deltaY : ev.deltaX) * unitP;
+    if (!delta) return;
+    ev.preventDefault();
+    if (isPaginated()) {
+      const now = Date.now();
+      if (now < wheelLockUntil) return;
+      wheelAcc += delta;
+      clearTimeout(wheelResetTimer);
+      wheelResetTimer = setTimeout(() => { wheelAcc = 0; }, 160);
+      if (Math.abs(wheelAcc) >= 36) {
+        const dir = wheelAcc > 0 ? 1 : -1;
+        wheelAcc = 0;
+        wheelLockUntil = now + 320;
+        turnPage(dir);
+      }
+      return;
+    }
+    const c = getContainer();
+    if (!c) return;
+    const max = Math.max(0, c.scrollHeight - c.clientHeight);
+    const before = c.scrollTop;
+    c.scrollTop = Math.max(0, Math.min(max, before + delta));
+    if (delta > 0 && c.scrollTop === before && before >= max - 1) {
+      clearTimeout(boundaryLoadTimer);
+      boundaryLoadTimer = setTimeout(() => {
+        try { state.rendition?.manager?.check?.(); } catch (_) { /* ignore */ }
+      }, 60);
+    }
+    scheduleLocationUpdate();
+    scheduleParaLayout();
+  }
+
+  function bindDoc(doc) {
+    if (!doc || state.boundDocs.has(doc)) return;
+    state.boundDocs.add(doc);
+    doc.addEventListener('click', handleDocClick, true);
+    doc.addEventListener('dblclick', handleDocDblClick, true);
+    doc.addEventListener('mouseup', handleDocSelection);
+    doc.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      state.pressInfo = { doc, detail: e.detail, x: e.clientX, y: e.clientY, time: Date.now() };
+    }, true);
+    // 点击正文后焦点在 iframe 内，键盘事件不会冒泡到父页面，这里单独绑定
+    doc.addEventListener('keydown', (e) => {
+      if (handleBookmarkShortcut(e)) return;
+      handleKeyNav(e);
+    });
+    doc.addEventListener('wheel', handleDocWheel, { passive: false });
+  }
+
+  function onViewportScroll() {
+    hideSelectionToolbar();
+    if (!$('#translation-panel').hidden) $('#translation-panel').hidden = true;
+    if (!scrollRaf) {
+      scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = 0;
+        scheduleLocationUpdate();
+        layoutParaTrans();
+      });
+    }
+  }
+
+  // epub.js 的 .epub-container 在 display 后才稳定创建，这里在渲染后补绑滚动监听
+  function bindViewportScroll() {
+    const container = document.querySelector('#viewer .epub-container');
+    if (container && !container.dataset.epubScrollBound) {
+      container.dataset.epubScrollBound = '1';
+      container.addEventListener('scroll', onViewportScroll, { passive: true });
+    }
+  }
+
+  function onRendered(event) {
+    const doc = event?.document?.nodeType === 9 ? event.document : getDoc();
+    if (!doc) return;
+    injectStyleInto(doc);
+    state.activeDoc = doc;
+    state.activeIframe = doc.defaultView?.frameElement || event?.iframe || getIframe();
+    bindDoc(doc);
+    bindViewportScroll();
+    requestAnimationFrame(() => {
+      annotateDoc(doc);
+      refreshParagraphs(doc);
+      updateLocation();
+      scheduleParaLayout();
+    });
+  }
+
+  async function openBook(id, cfi = '') {
+    const bookMeta = state.books.find((b) => b.id === id);
+    if (!bookMeta) return;
+    if (state.shelfOpen) closeShelf();
+    toast(`正在打开《${bookMeta.name}》`);
+    try {
+      const res = await fetch(`/api/books/${id}/file`);
+      if (!res.ok) throw new Error('书籍文件读取失败');
+      const buffer = await res.arrayBuffer();
+
+      if (state.book?.destroy) {
+        try { state.book.destroy(); } catch (_) { /* ignore */ }
+      }
+      $('#viewer').innerHTML = '';
+      state.activeDoc = null;
+      state.activeIframe = null;
+      lastLocation = null;
+      hidePopover();
+      hideSelectionToolbar();
+      $('#translation-panel').hidden = true;
+
+      const book = ePub(buffer);
+      state.book = book;
+      state.currentBookId = id;
+      state.currentCfi = '';
+      state.currentHref = '';
+      state.currentChapterKey = '';
+      state.transOpenChapters.clear();
+      loadParaEntries(id);
+      renderParaTransPane();
+      closeBookmarkEditor();
+      renderBookmarks();
+      const twoPage = !!state.settings.twoPage;
+      applyReaderLayout();
+      const rendition = book.renderTo('viewer', twoPage ? {
+        width: '100%',
+        height: '100%',
+        // 双页并排：epub.js 原生分页，宽屏下左右两页，过窄时自动回退单页
+        spread: 'always',
+        minSpreadWidth: 420,
+        gap: 36,
+        manager: 'default',
+        flow: 'paginated',
+        axis: 'horizontal',
+        allowScriptedContent: false,
+      } : {
+        width: '100%',
+        height: '100%',
+        spread: 'none',
+        // 纵向连续滚动：滚轮/触控板自然滚动，章节按顺序向下排列，翻页稳定
+        manager: 'continuous',
+        flow: 'scrolled',
+        axis: 'vertical',
+        allowScriptedContent: false,
+      });
+      state.rendition = rendition;
+      applyBookTheme();
+      rendition.hooks.content.register((contents) => {
+        const doc = contents?.document;
+        if (!doc) return;
+        injectStyleInto(doc);
+        state.activeDoc = doc;
+        state.activeIframe = doc.defaultView?.frameElement || null;
+        bindDoc(doc);
+        annotateDoc(doc);
+        refreshParagraphs(doc);
+      });
+      rendition.on('rendered', onRendered);
+      rendition.on('relocated', (loc) => {
+        updateLocation(loc);
+        scheduleParaLayout();
+      });
+
+      const start = cfi || bookMeta.cfi;
+      try { await rendition.display(start); } catch (_) { await rendition.display(); }
+      // 滚动只做轻量节流更新，完整位置计算放到停止滚动后
+      bindViewportScroll();
+
+      state.toc = (book.navigation && book.navigation.toc) || [];
+      renderToc();
+      renderShelf();
+      $('#toc-book-name').textContent = bookMeta.name || '未命名';
+      $('#empty-state').hidden = true;
+      $('#status-book').textContent = `正在阅读：${bookMeta.name}`;
+      $('#chapter-label').textContent = state.tocFlat[0]?.label || state.toc[0]?.label || '正文';
+      saveState();
+      setTimeout(() => {
+        bindViewportScroll();
+        allDocs().forEach((doc) => {
+          annotateDoc(doc);
+          refreshParagraphs(doc);
+        });
+        updateLocation();
+        applyPendingAnchor();
+        scheduleParaLayout();
+      }, 350);
+      setTimeout(() => applyPendingAnchor(), 900);
+    } catch (err) {
+      toast(`打开失败：${err.message}`);
+      console.error(err);
+    }
+  }
+
+  async function importBooks(files) {
+    for (const file of files) {
+      if (!/\.epub$/i.test(file.name)) {
+        toast(`跳过非 EPUB 文件：${file.name}`);
+        continue;
+      }
+      toast(`正在导入《${file.name}》…`);
+      try {
+        const buffer = await file.arrayBuffer();
+        const res = await fetch('/api/books', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/epub+zip',
+            'x-file-name': encodeURIComponent(file.name),
+          },
+          body: buffer,
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || '导入失败');
+        state.books.unshift(data.book);
+        renderShelf();
+        await openBook(data.book.id);
+        toast(`《${data.book.name}》已导入书架`);
+      } catch (err) {
+        const raw = String(err?.message || err || '');
+        const offline = /Failed to fetch|NetworkError|Load failed|ERR_CONNECTION|fetch/i.test(raw);
+        toast(offline
+          ? '导入失败：无法连接本地服务，请双击 D:\\temp3\\epub-reader\\启动阅读器.bat 后刷新页面'
+          : `导入失败：${raw}`);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- UI binding
+  function bindUI() {
+    $('#btn-import').onclick = () => $('#file-input').click();
+    $('#empty-import').onclick = () => $('#file-input').click();
+    $('#file-input').onchange = (e) => {
+      importBooks(Array.from(e.target.files || []));
+      e.target.value = '';
+    };
+
+    // 书架作为独立页面，左侧边栏只显示当前书籍目录
+    $('#btn-shelf').onclick = openShelf;
+    $('#brand-home').onclick = openShelf;
+    $('#shelf-close').onclick = closeShelf;
+    $('#shelf-import').onclick = () => $('#file-input').click();
+    $('#shelf-empty-import').onclick = () => $('#file-input').click();
+    $('#shelf-filter').oninput = renderShelf;
+    $('#btn-prev').onclick = () => turnPage(-1);
+    $('#btn-next').onclick = () => turnPage(1);
+
+    // 左右侧栏折叠 / 展开
+    $('#btn-collapse-left').onclick = () => setPanelCollapsed('left', true);
+    $('#btn-collapse-right').onclick = () => setPanelCollapsed('right', true);
+    $('#btn-expand-left').onclick = () => setPanelCollapsed('left', false);
+    $('#btn-expand-right').onclick = () => setPanelCollapsed('right', false);
+    bindRightResizer();
+
+    // 右侧边栏栏目切换：词典 / 精析 / 生词 / 设置
+    document.querySelectorAll('#right-tabs .rtab').forEach((btn) => {
+      btn.onclick = () => switchRightTab(btn.dataset.rtab);
+    });
+    $('#btn-vocab').onclick = () => {
+      if (state.settings.rightCollapsed) setPanelCollapsed('right', false);
+      switchRightTab('vocab');
+    };
+    $('#btn-add-bookmark').onclick = beginAddBookmark;
+    $('#bm-add-btn').onclick = beginAddBookmark;
+    $('#bm-save').onclick = saveBookmarkDraft;
+    $('#bm-cancel').onclick = closeBookmarkEditor;
+    const bmInput = $('#bm-note-input');
+    if (bmInput) {
+      bmInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeBookmarkEditor(); }
+        else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveBookmarkDraft(); }
+      });
+    }
+    const transCardsToggle = $('#trans-cards-toggle');
+    if (transCardsToggle) {
+      transCardsToggle.onclick = () => {
+        state.settings.transCardsCollapsed = !state.settings.transCardsCollapsed;
+        saveState();
+        renderTransCards();
+        scheduleParaLayout();
+      };
+    }
+    $('#btn-settings').onclick = () => {
+      if (state.settings.rightCollapsed) setPanelCollapsed('right', false);
+      switchRightTab('settings');
+    };
+
+    $('#vocab-search').oninput = renderVocab;
+    $('#btn-export').onclick = exportVocab;
+    $('#btn-review').onclick = () => openReview('due');
+    $('#btn-review-panel').onclick = () => openReview('due');
+    $('#review-close').onclick = closeReview;
+    $('#review-modal').onclick = (e) => { if (e.target.id === 'review-modal') closeReview(); };
+    $('#vocab-check-all').onchange = (e) => {
+      const keys = shownVocabKeys.filter((k) => state.vocab[k]);
+      if (e.target.checked) keys.forEach((k) => state.selected.add(k));
+      else keys.forEach((k) => state.selected.delete(k));
+      renderVocab();
+    };
+    $('#btn-del-selected').onclick = deleteSelectedWords;
+    $('#btn-clear-vocab').onclick = () => {
+      if (!confirm('确定清空整个生词本？此操作不可恢复。')) return;
+      state.vocab = {};
+      state.selected.clear();
+      vocabVersion += 1;
+      markAllNow();
+      renderVocab();
+      updateReviewBadge();
+      refreshWordViews();
+      saveState();
+    };
+
+    $('#font-dec').onclick = () => changeSetting('fontSize', Math.max(14, state.settings.fontSize - 1));
+    $('#font-inc').onclick = () => changeSetting('fontSize', Math.min(30, state.settings.fontSize + 1));
+    $('#theme-select').onchange = (e) => changeSetting('theme', e.target.value);
+    $('#gloss-toggle').onchange = (e) => changeSetting('showGloss', e.target.checked);
+
+    $('#set-fontsize').oninput = (e) => changeSetting('fontSize', Number(e.target.value));
+    $('#set-pagewidth').oninput = (e) => changeSetting('pageWidth', Number(e.target.value));
+    $('#toolbar-width').oninput = (e) => changeSetting('pageWidth', Number(e.target.value));
+    $('#set-twopage').onchange = (e) => changeSetting('twoPage', e.target.checked);
+    $('#spread-toggle').onclick = () => changeSetting('twoPage', !state.settings.twoPage);
+    $('#set-lineheight').oninput = (e) => changeSetting('lineHeight', Number(e.target.value));
+    $('#set-rate').oninput = (e) => changeSetting('voiceRate', Number(e.target.value));
+    $('#set-accent').onchange = (e) => changeSetting('accent', e.target.value);
+    $('#set-theme').onchange = (e) => changeSetting('theme', e.target.value);
+    $('#set-gloss').onchange = (e) => changeSetting('showGloss', e.target.checked);
+    $('#set-online').onchange = (e) => changeSetting('onlineDict', e.target.checked);
+    $('#set-translate').onchange = (e) => setTranslateProvider(e.target.value);
+    const transEngineSel = $('#trans-engine');
+    if (transEngineSel) transEngineSel.onchange = (e) => setTranslateProvider(e.target.value);
+    const libreUrlInput = $('#set-libre-url');
+    if (libreUrlInput) {
+      const applyLibreUrl = () => {
+        const v = String(libreUrlInput.value || '').trim() || 'http://127.0.0.1:5000';
+        libreUrlInput.value = v;
+        if (state.settings.libreUrl === v) return;
+        state.settings.libreUrl = v;
+        saveState();
+        const statusEl = $('#libre-status');
+        if (statusEl) { statusEl.textContent = ''; statusEl.className = 'libre-status'; }
+        if (translateProvider() === 'local') checkLibreStatus({ silent: true });
+      };
+      libreUrlInput.onchange = applyLibreUrl;
+      libreUrlInput.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); libreUrlInput.blur(); } };
+    }
+    const libreCheckBtn = $('#btn-libre-check');
+    if (libreCheckBtn) libreCheckBtn.onclick = () => checkLibreStatus();
+
+    // 译文字号与译文折叠
+    const setTransFontSize = (v) => changeSetting('transFontSize', Math.min(26, Math.max(12, Math.round(Number(v) || 15))));
+    $('#set-transfontsize').oninput = (e) => setTransFontSize(Number(e.target.value));
+    $('#trans-font-dec').onclick = () => setTransFontSize((Number(state.settings.transFontSize) || 15) - 1);
+    $('#trans-font-inc').onclick = () => setTransFontSize((Number(state.settings.transFontSize) || 15) + 1);
+    $('#trans-fold-all').onclick = () => {
+      const n = state.paraEntries.length;
+      const allCollapsed = n > 0 && state.paraEntries.every((e) => e.collapsed);
+      setAllTransCollapsed(!allCollapsed);
+    };
+    $('#btn-fold-all-trans').onclick = () => setAllTransCollapsed(true);
+    $('#btn-unfold-all-trans').onclick = () => setAllTransCollapsed(false);
+    const transPane = $('#rpanel-trans');
+    if (transPane) transPane.addEventListener('wheel', handleTransWheel, { passive: false });
+
+    const doSideSearch = () => {
+      const raw = String($('#side-dict-search').value || '').trim();
+      if (!raw) return;
+      showSideLookup(raw);
+    };
+    $('#btn-side-lookup').onclick = doSideSearch;
+    $('#side-dict-search').onkeydown = (e) => { if (e.key === 'Enter') doSideSearch(); };
+
+    const doSearch = () => {
+      const word = cleanWord($('#dict-search').value);
+      if (!word) return;
+      $('#dict-search').value = '';
+      showSideLookup(word);
+    };
+    $('#btn-search').onclick = doSearch;
+    $('#dict-search').onkeydown = (e) => { if (e.key === 'Enter') doSearch(); };
+
+    $('#sel-translate').onclick = () => {
+      if (state.selectionText) translateSelection(state.selectionText, state.selectionPos);
+    };
+    $('#sel-speak').onclick = () => speak(state.selectionText);
+    $('#sel-word').onclick = () => {
+      const text = String(state.selectionText || '').trim();
+      if (!text) return;
+      const words = text.split(/\s+/).filter(Boolean);
+      showSideLookup(text, { phrase: words.length > 1 });
+    };
+    $('#tp-close').onclick = () => { $('#translation-panel').hidden = true; };
+    $('#tp-speak').onclick = () => {
+      const text = $('#tp-result').textContent;
+      if (!text || /正在翻译|失败/.test(text)) return;
+      speak(text, 'zh-CN');
+    };
+
+    document.addEventListener('click', (e) => {
+      const f = getIframe();
+      if (f && e.target === f) return;
+      // 点击弹窗本体、搜索框或右/左侧栏内部时保持弹窗
+      if (e.target.closest('.word-popover, .selection-toolbar, .translation-panel, .search-wrap, .sidebar, .topbar, .toolbar')) {
+        return;
+      }
+      if (e.target.closest('#reading-pane')) {
+        restoreReadingState();
+        return;
+      }
+      hidePopover();
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.target?.matches?.('input, textarea, select')) return;
+      if (state.shelfOpen) {
+        if (e.key === 'Escape') closeShelf();
+        return;
+      }
+      if (!$('#review-modal').hidden && state.review) {
+        if (e.key === 'Escape') { closeReview(); return; }
+        if (e.code === 'Space' || e.key === ' ') { e.preventDefault(); revealReview(); return; }
+        const ratingKeys = { 1: 'again', 2: 'hard', 3: 'good', 4: 'easy' };
+        if (ratingKeys[e.key] && state.review.revealed) { rateAndNext(ratingKeys[e.key]); return; }
+        return;
+      }
+      if (e.key === 'Escape') {
+        restoreReadingState();
+        return;
+      }
+      if (handleBookmarkShortcut(e)) return;
+      handleKeyNav(e);
+    });
+
+    window.addEventListener('resize', () => {
+      applyRightWidth();
+      scheduleParaLayout();
+    });
+    window.addEventListener('online', () => $('#online-dot').className = 'online-dot on');
+    window.addEventListener('offline', () => $('#online-dot').className = 'online-dot off');
+  }
+
+  // 单页连续滚动 <-> 双页分页 / 侧栏折叠时，用「当前可见文字片段」作锚点恢复阅读位置。
+  // 只记录段落文本首部会在长段落跨页时跳到段落开头，这里以视口顶部实际字符为准。
+  function findViewOfDoc(doc) {
+    const views = state.rendition?.manager?.views?.all?.() || [];
+    return views.find((v) => v?.contents?.document === doc) || null;
+  }
+
+  function caretAt(doc, x, y) {
+    try {
+      if (typeof doc.caretRangeFromPoint === 'function') return doc.caretRangeFromPoint(x, y);
+      if (typeof doc.caretPositionFromPoint === 'function') {
+        const pos = doc.caretPositionFromPoint(x, y);
+        if (!pos || !pos.offsetNode) return null;
+        const range = doc.createRange();
+        range.setStart(pos.offsetNode, pos.offset);
+        range.collapse(true);
+        return range;
+      }
+    } catch (_) { /* ignore */ }
+    return null;
+  }
+
+  function captureReadingAnchor() {
+    const container = getContainer();
+    if (!container) return null;
+    const cr = container.getBoundingClientRect();
+    const frames = allIframes().map((frame) => ({ frame, doc: frame.contentDocument }));
+    for (const { frame, doc } of frames) {
+      if (!doc || !doc.body) continue;
+      const fr = frame.getBoundingClientRect();
+      const clipTop = Math.max(fr.top, cr.top);
+      const clipBottom = Math.min(fr.bottom, cr.bottom);
+      const clipLeft = Math.max(fr.left, cr.left);
+      const clipRight = Math.min(fr.right, cr.right);
+      if (clipBottom - clipTop < 24 || clipRight - clipLeft < 80) continue;
+      const view = findViewOfDoc(doc);
+      const maxDy = Math.min(300, Math.floor(clipBottom - clipTop) - 8);
+      for (let dy = 12; dy < maxDy; dy += 10) {
+        for (const fx of [0.5, 0.25, 0.75, 0.4, 0.6, 0.15, 0.85]) {
+          const gx = clipLeft + (clipRight - clipLeft) * fx;
+          const gy = clipTop + dy;
+          const range = caretAt(doc, gx - fr.left, gy - fr.top);
+          if (!range || !range.startContainer || range.startContainer.nodeType !== 3) continue;
+          const node = range.startContainer;
+          const parent = node.parentElement;
+          if (!parent || parent.closest('.epub-para-btn, .epub-gloss, .epub-para-trans, rt, script, style, button, sup')) continue;
+          const raw = node.nodeValue || '';
+          let off = range.startOffset;
+          while (off < raw.length && /\s/.test(raw[off])) off += 1;
+          const snippet = raw.slice(off, off + 40).replace(/\s+/g, ' ').trim();
+          if (snippet.length < 8) continue;
+          let yOffset = dy;
+          try {
+            const chRange = doc.createRange();
+            chRange.setStart(node, off);
+            chRange.setEnd(node, Math.min(raw.length, off + 1));
+            const rr = chRange.getBoundingClientRect();
+            yOffset = Math.round(fr.top + rr.top - cr.top);
+          } catch (_) { /* ignore */ }
+          return {
+            text: snippet,
+            index: view?.section?.index,
+            href: view?.section?.href || '',
+            yOffset,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  // 在文档正文中建立「归一化文本 -> DOM 字符位置」的映射，跳过注音/译文等注入节点
+  function anchorTextMap(doc) {
+    const map = [];
+    let text = '';
+    try {
+      const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT, {
+        acceptNode(n) {
+          const p = n.parentElement;
+          if (!p || !n.nodeValue) return NodeFilter.FILTER_REJECT;
+          if (p.closest('.epub-para-btn, .epub-gloss, .epub-para-trans, rt, script, style, noscript, button, .epub-vocab rt')) return NodeFilter.FILTER_REJECT;
+          return NodeFilter.FILTER_ACCEPT;
+        },
+      });
+      let n;
+      while ((n = walker.nextNode())) {
+        const v = n.nodeValue || '';
+        for (let i = 0; i < v.length; i += 1) {
+          const ch = v[i];
+          if (/\s/.test(ch)) {
+            if (text && text[text.length - 1] !== ' ') {
+              text += ' ';
+              map.push({ node: n, offset: i });
+            }
+          } else {
+            text += ch;
+            map.push({ node: n, offset: i });
+          }
+        }
+      }
+    } catch (_) { /* ignore */ }
+    return { text, map };
+  }
+
+  function locateAnchorRange(anchor) {
+    if (!anchor || !anchor.text) return null;
+    const needle = String(anchor.text).replace(/\s+/g, ' ').trim();
+    if (needle.length < 4) return null;
+    const docs = allDocs().slice().sort((a, b) => {
+      const ia = findViewOfDoc(a)?.section?.index === anchor.index ? 0 : 1;
+      const ib = findViewOfDoc(b)?.section?.index === anchor.index ? 0 : 1;
+      return ia - ib;
+    });
+    for (const doc of docs) {
+      if (!doc || !doc.body) continue;
+      const { text, map } = anchorTextMap(doc);
+      if (!text) continue;
+      let idx = -1;
+      for (const len of [needle.length, Math.min(needle.length, 26), Math.min(needle.length, 16), Math.min(needle.length, 10)]) {
+        if (len < 4) continue;
+        const probe = needle.slice(0, len).trim();
+        idx = text.indexOf(probe);
+        if (idx >= 0) break;
+      }
+      if (idx < 0) continue;
+      const start = map[idx];
+      if (!start || !start.node || !start.node.isConnected) continue;
+      try {
+        const range = doc.createRange();
+        range.setStart(start.node, start.offset);
+        range.setEnd(start.node, Math.min(start.node.nodeValue.length, start.offset + 1));
+        const rect = range.getBoundingClientRect();
+        if (!rect || (!rect.width && !rect.height)) continue;
+        const frame = doc.defaultView?.frameElement;
+        if (!frame || !frame.isConnected) continue;
+        return { doc, range, rect, frame, view: findViewOfDoc(doc) };
+      } catch (_) { /* ignore */ }
+    }
+    return null;
+  }
+
+  function applyPendingAnchor() {
+    if (!pendingAnchor) return;
+    const anchor = pendingAnchor;
+    const hit = locateAnchorRange(anchor);
+    if (!hit) {
+      anchorTries += 1;
+      if (anchorTries <= 6) setTimeout(applyPendingAnchor, 350);
+      else { pendingAnchor = null; anchorTries = 0; }
+      return;
+    }
+    pendingAnchor = null;
+    anchorTries = 0;
+    const c = getContainer();
+    if (!c) return;
+    const cr = c.getBoundingClientRect();
+    const fr = hit.frame.getBoundingClientRect();
+    if (isPaginated()) {
+      const delta = Number(state.rendition?.manager?.layout?.delta) || cr.width || 1;
+      const contentX = fr.left - cr.left + c.scrollLeft + hit.rect.left;
+      const max = Math.max(0, c.scrollWidth - c.clientWidth);
+      const target = Math.floor(contentX / delta) * delta;
+      c.scrollLeft = Math.max(0, Math.min(max, target));
+    } else {
+      const contentY = fr.top - cr.top + c.scrollTop + hit.rect.top;
+      const offY = Number.isFinite(anchor.yOffset) ? anchor.yOffset : 40;
+      const max = Math.max(0, c.scrollHeight - c.clientHeight);
+      c.scrollTop = Math.max(0, Math.min(max, contentY - offY));
+    }
+    scheduleLocationUpdate();
+    scheduleParaLayout();
+  }
+
+  // 侧栏折叠/展开后阅读区宽度变化：先记录当前可见段落，重排后按锚点回到原位置
+  function relayoutAfterPanelToggle(anchor) {
+    pendingAnchor = anchor || null;
+    anchorTries = 0;
+    const r = state.rendition;
+    if (!r) return;
+    clearTimeout(relayoutAfterPanelToggle._t1);
+    clearTimeout(relayoutAfterPanelToggle._t2);
+    clearTimeout(relayoutAfterPanelToggle._t3);
+    relayoutAfterPanelToggle._t1 = setTimeout(() => {
+      try { r.resize?.(); } catch (_) { /* ignore */ }
+      // 连续滚动模式再触发一次章节高度重算
+      try {
+        const m = r.manager;
+        const views = m?.views?.all?.() || [];
+        views.forEach((v) => { try { v.expand?.(true); } catch (_) { /* ignore */ } });
+        m?.check?.();
+      } catch (_) { /* ignore */ }
+      scheduleParaLayout();
+    }, 60);
+    relayoutAfterPanelToggle._t2 = setTimeout(() => { applyPendingAnchor(); scheduleParaLayout(); }, 520);
+    relayoutAfterPanelToggle._t3 = setTimeout(() => { applyPendingAnchor(); scheduleParaLayout(); }, 1100);
+  }
+
+  // 拖动原文与右侧栏之间的分隔线调整两边分区宽度
+  function bindRightResizer() {
+    const resizer = $('#right-resizer');
+    if (!resizer) return;
+    let drag = null;
+
+    resizer.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || state.settings.rightCollapsed) return;
+      const ws = document.querySelector('.workspace');
+      const panel = $('#right-panel');
+      if (!ws || !panel) return;
+      e.preventDefault();
+      const startW = panel.getBoundingClientRect().width || 330;
+      drag = {
+        ws,
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startW,
+        width: startW,
+        moved: false,
+        anchor: state.currentBookId ? captureReadingAnchor() : null,
+      };
+      resizer.classList.add('dragging');
+      document.body.classList.add('resizing-pane');
+      try { resizer.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+    });
+
+    resizer.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const dx = drag.startX - e.clientX;
+      const next = clampRightWidth(drag.startW + dx);
+      if (next === drag.width) return;
+      drag.width = next;
+      drag.moved = true;
+      drag.ws.style.setProperty('--right-w', `${next}px`);
+      scheduleParaLayout();
+    });
+
+    const finish = (e) => {
+      if (!drag) return;
+      const d = drag;
+      drag = null;
+      resizer.classList.remove('dragging');
+      document.body.classList.remove('resizing-pane');
+      try { resizer.releasePointerCapture?.((e && e.pointerId) || d.pointerId); } catch (_) { /* ignore */ }
+      if (!d.moved) return;
+      state.settings.rightWidth = d.width;
+      saveState();
+      if (state.currentBookId) {
+        relayoutAfterPanelToggle(d.anchor);
+      } else {
+        scheduleParaLayout();
+      }
+    };
+    resizer.addEventListener('pointerup', finish);
+    resizer.addEventListener('pointercancel', finish);
+
+    // 双击分隔线：恢复默认栏宽
+    resizer.addEventListener('dblclick', () => {
+      if (!Number(state.settings.rightWidth)) return;
+      const anchor = state.currentBookId ? captureReadingAnchor() : null;
+      state.settings.rightWidth = 0;
+      applyRightWidth();
+      saveState();
+      if (state.currentBookId) relayoutAfterPanelToggle(anchor);
+      else scheduleParaLayout();
+    });
+  }
+
+  function setPanelCollapsed(side, collapsed) {
+    const key = side === 'left' ? 'leftCollapsed' : 'rightCollapsed';
+    if (!!state.settings[key] === !!collapsed) return;
+    const anchor = state.currentBookId ? captureReadingAnchor() : null;
+    state.settings[key] = !!collapsed;
+    applyPanelLayout();
+    saveState();
+    if (state.currentBookId) relayoutAfterPanelToggle(anchor);
+  }
+
+  function changeSetting(key, value) {
+    // 切换单页/双页前先记录当前位置与可见段落，渲染完成后按文本锚点精确定位
+    const switchAnchor = key === 'twoPage' ? captureReadingAnchor() : null;
+    const switchCfi = key === 'twoPage'
+      ? (safeCurrentLocation()?.start?.cfi || state.currentCfi || '')
+      : '';
+    state.settings[key] = value;
+    if (key === 'transFontSize') {
+      applyTransFontSize();
+      saveState();
+      scheduleParaLayout();
+      return;
+    }
+    if (key === 'onlineDict') wordCache.clear();
+    applySettings();
+    saveState();
+    if (key === 'showGloss') {
+      allDocs().forEach((doc) => {
+        doc.documentElement?.classList.toggle('epub-hide-gloss', !state.settings.showGloss);
+      });
+    }
+    if (key === 'fontSize' || key === 'lineHeight' || key === 'theme' || key === 'showGloss') {
+      setTimeout(() => applyBookTheme(), 30);
+    }
+    if (key === 'pageWidth') {
+      if (state.settings.twoPage) {
+        // 双页分页模式下宽度变化需要 epub.js 重新布局并回到当前位置
+        setTimeout(() => {
+          try { state.rendition?.resize?.(); } catch (_) { /* ignore */ }
+        }, 30);
+      } else {
+        setTimeout(() => applyBookTheme(), 30);
+      }
+    }
+    if (key === 'twoPage') {
+      // 单页连续滚动 <-> 双页分页：保留当前位置重新渲染
+      const id = state.currentBookId;
+      pendingAnchor = switchAnchor;
+      anchorTries = 0;
+      if (id) {
+        // 先用锚点所在章节的 href 打开到该章，随后由锚点精确定位到具体段落
+        setTimeout(() => openBook(id, switchAnchor?.href || switchCfi), 40);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- boot
+  async function boot() {
+    bindUI();
+    try {
+      const [s, b] = await Promise.all([api('/api/state'), api('/api/books')]);
+      state.vocab = s.vocabulary || {};
+      // 为旧生词补齐记忆曲线字段
+      Object.values(state.vocab).forEach((v) => {
+        if (v.dueAt == null) {
+          v.stage = Number(v.stage) || 0;
+          v.reps = Number(v.reps) || 0;
+          v.lapses = Number(v.lapses) || 0;
+          v.dueAt = (Number(v.addedAt) || Date.now()) + REVIEW_INTERVALS[0];
+          v.mastered = !!v.mastered;
+          saveState();
+        }
+      });
+      state.translations = s.translations || {};
+      state.bookmarks = Array.isArray(s.bookmarks) ? s.bookmarks.filter((x) => x && x.bookId) : [];
+      state.settings = { ...DEFAULT_SETTINGS, ...(s.settings || {}) };
+      state.books = b.books || [];
+      state.dictCount = b.dictCount || 0;
+      applySettings();
+      renderShelf();
+      renderVocab();
+      renderBookmarks();
+      updateReviewBadge();
+      $('#dict-meta').textContent = `离线词库 ${state.dictCount.toLocaleString()} 条 · 在线释义与翻译可用`;
+      $('#status-dict').textContent = `离线词库 ${state.dictCount.toLocaleString()} 条`;
+      $('#online-dot').className = `online-dot ${navigator.onLine ? 'on' : 'off'}`;
+      const last = state.books.find((x) => x.id === s.lastBookId);
+      if (last) await openBook(last.id);
+      else if (state.books.length) openShelf();
+    } catch (err) {
+      $('#dict-meta').textContent = `初始化失败：${err.message}（请确认已启动本地服务）`;
+      toast(`初始化失败：${err.message}`);
+    }
+  }
+
+  boot();
+})();

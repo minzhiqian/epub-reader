@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>EPUB 阅读器 · 沉浸式英文精读</title>
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body data-theme="paper">
+  <div id="app">
+    <header class="topbar">
+      <div class="brand" id="brand-home" title="打开书架">
+        <span class="brand-mark">E</span>
+        <div class="brand-text">
+          <strong>EPUB 阅读器</strong>
+          <small>沉浸式英文精读</small>
+        </div>
+      </div>
+      <div class="top-actions">
+        <button id="btn-shelf" class="btn ghost" title="打开书架页面">☰ 书架</button>
+        <button id="btn-import" class="btn primary">＋ 导入 EPUB</button>
+        <input id="file-input" type="file" accept=".epub,application/epub+zip" hidden>
+        <div class="search-wrap">
+          <input id="dict-search" type="search" placeholder="输入单词，回车查询" autocomplete="off">
+          <button id="btn-search" class="btn ghost">查词</button>
+        </div>
+        <button id="btn-review" class="btn ghost" title="按记忆曲线复习生词">复习 <span id="review-count" class="badge">0</span></button>
+        <button id="btn-vocab" class="btn ghost">生词本 <span id="vocab-count" class="badge">0</span></button>
+        <button id="btn-settings" class="btn ghost" title="阅读设置">设置</button>
+      </div>
+    </header>
+
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <button id="btn-prev" class="icon-btn" title="上一页">‹</button>
+        <button id="btn-next" class="icon-btn" title="下一页">›</button>
+        <span class="divider"></span>
+        <span id="chapter-label" class="chapter-label">尚未打开书籍</span>
+        <button id="btn-add-bookmark" class="mini-btn bm-quick" type="button" title="在当前位置添加书签（Alt + B）">＋ 书签</button>
+      </div>
+      <div class="toolbar-right">
+        <button id="font-dec" class="mini-btn" title="缩小字号">A−</button>
+        <button id="font-inc" class="mini-btn" title="放大字号">A＋</button>
+        <input id="toolbar-width" class="tb-range" type="range" min="460" max="1040" step="20" title="页面宽窄（每行显示字数）">
+        <button id="spread-toggle" class="mini-btn" title="切换单页 / 双页显示">单页</button>
+        <select id="theme-select" class="mini-select" title="阅读主题">
+          <option value="paper">纸张</option>
+          <option value="sepia">米黄</option>
+          <option value="night">夜间</option>
+        </select>
+        <label class="switch"><input id="gloss-toggle" type="checkbox"><span>显示词义</span></label>
+        <span id="online-dot" class="online-dot" title="在线补充词典状态"></span>
+      </div>
+    </div>
+
+    <div class="workspace">
+      <aside class="sidebar left" id="sidebar-left">
+        <div id="toc-view" class="side-view">
+          <div class="side-head">
+            <span>章节目录</span>
+            <span class="side-head-right">
+              <span id="toc-book-name" class="muted">未打开书籍</span>
+              <button id="btn-collapse-left" class="pane-collapse" title="折叠目录栏" aria-label="折叠目录栏">«</button>
+            </span>
+          </div>
+          <div id="toc-list" class="toc-list"></div>
+        </div>
+      </aside>
+
+      <main class="reading-pane" id="reading-pane">
+        <button id="btn-expand-left" class="edge-handle left" title="展开目录栏" hidden>目录</button>
+        <button id="btn-expand-right" class="edge-handle right" title="展开右侧栏" hidden>侧栏</button>
+        <div id="viewer"></div>
+        <div id="empty-state" class="empty-state">
+          <div class="empty-book">E</div>
+          <h2>开始你的精读</h2>
+          <p>导入一本本地 EPUB 英文书：单击单词查词发音，双击加入生词本并标注下划线与中文注释。</p>
+          <button id="empty-import" class="btn primary">选择 EPUB 文件</button>
+          <div class="empty-meta" id="dict-meta">正在加载离线词库…</div>
+        </div>
+
+        <div id="selection-toolbar" class="floating selection-toolbar" hidden>
+          <button id="sel-translate" class="float-btn">翻译</button>
+          <button id="sel-word" class="float-btn">查词</button>
+          <button id="sel-speak" class="float-btn">朗读</button>
+        </div>
+
+        <div id="word-popover" class="floating word-popover" hidden></div>
+
+        <div id="translation-panel" class="floating translation-panel" hidden>
+          <div class="tp-head">
+            <span class="tp-title">划选翻译</span>
+            <button id="tp-close" class="close-btn" title="关闭">×</button>
+          </div>
+          <div id="tp-original" class="tp-original"></div>
+          <div id="tp-result" class="tp-result"></div>
+          <div class="tp-foot">
+            <span id="tp-source" class="muted"></span>
+            <button id="tp-speak" class="text-btn">朗读译文</button>
+          </div>
+        </div>
+
+        <div id="toast" class="toast" hidden></div>
+      </main>
+
+      <aside class="sidebar right" id="right-panel">
+        <div class="right-head">
+          <nav class="right-tabs" id="right-tabs" role="tablist">
+            <button class="rtab active" data-rtab="dict" role="tab">词典</button>
+            <button class="rtab" data-rtab="analysis" role="tab">精析</button>
+            <button class="rtab" data-rtab="trans" role="tab">译文</button>
+            <button class="rtab" data-rtab="bookmarks" role="tab">书签 <span id="bookmark-count-2" class="badge">0</span></button>
+            <button class="rtab" data-rtab="vocab" role="tab">生词 <span id="vocab-count-2" class="badge">0</span></button>
+            <button class="rtab" data-rtab="settings" role="tab">设置</button>
+          </nav>
+          <button id="btn-collapse-right" class="pane-collapse" title="折叠右侧栏" aria-label="折叠右侧栏">»</button>
+        </div>
+
+        <section class="right-pane" id="rpanel-dict">
+          <div class="vocab-tools side-dict-tools">
+            <input id="side-dict-search" type="search" placeholder="输入单词或短语查询…" autocomplete="off">
+            <button id="btn-side-lookup" class="btn ghost">查词</button>
+          </div>
+          <div id="side-dict" class="side-dict">
+            <div class="side-placeholder">在正文<b>单击</b>单词查询释义；<b>划选</b>短语或句子可翻译。查询结果会显示在这里。</div>
+          </div>
+        </section>
+
+        <section class="right-pane" id="rpanel-analysis" hidden>
+          <div id="side-analysis" class="side-analysis">
+            <div class="side-placeholder">单击单词、划选短语或句子，这里会显示原文、译文、上下文与重点词汇精析。</div>
+          </div>
+        </section>
+
+        <section class="right-pane pane-trans" id="rpanel-trans" hidden>
+          <div class="trans-head">
+            <span class="trans-count" id="trans-count">段落译文</span>
+            <span class="trans-tools">
+              <select id="trans-engine" class="trans-engine" title="选择翻译引擎：在线 API 或本地 LibreTranslate（Argos）" aria-label="翻译引擎">
+                <option value="auto">在线 API</option>
+                <option value="google">Google 备用</option>
+                <option value="local">本地引擎</option>
+              </select>
+              <button id="trans-font-dec" class="text-btn" type="button" title="缩小译文字号">A−</button>
+              <span class="trans-font-val" id="trans-font-val">15px</span>
+              <button id="trans-font-inc" class="text-btn" type="button" title="放大译文字号">A＋</button>
+              <button id="trans-fold-all" class="text-btn" type="button" title="折叠全部译文">全部折叠</button>
+            </span>
+          </div>
+          <div id="para-trans-body" class="para-trans-body">
+            <div class="side-placeholder">点击正文段落末尾的「译」标签，译文会显示在原文右侧，并与原文同步滚动。</div>
+          </div>
+          <div id="trans-cards" class="trans-cards">
+            <button id="trans-cards-toggle" class="trans-cards-head" type="button" aria-expanded="true" title="折叠 / 展开译文摘要卡">
+              <span class="tc-caret">▾</span>
+              <span class="tc-title">译文摘要卡</span>
+              <span id="trans-cards-count" class="tc-count"></span>
+              <span class="tc-tip">点卡片跳到原文段落</span>
+            </button>
+            <div id="trans-cards-list" class="trans-cards-list"></div>
+          </div>
+        </section>
+
+        <section class="right-pane pane-bookmarks" id="rpanel-bookmarks" hidden>
+          <div class="side-head bm-head">
+            <span>书签 <em id="bm-count" class="muted"></em></span>
+            <span class="head-actions">
+              <button id="bm-add-btn" class="text-btn" type="button" title="在当前位置添加书签（Alt + B）">＋ 添加当前位置</button>
+            </span>
+          </div>
+          <div id="bm-editor" class="bm-editor" hidden>
+            <div id="bm-editor-loc" class="bm-editor-loc"></div>
+            <div id="bm-editor-excerpt" class="bm-editor-excerpt"></div>
+            <textarea id="bm-note-input" rows="2" maxlength="200" placeholder="写一句简短笔记（可留空）…"></textarea>
+            <div class="bm-editor-actions">
+              <span id="bm-editor-hint" class="muted">简短笔记（可留空）· Ctrl + Enter 保存</span>
+              <button id="bm-cancel" class="mini-btn" type="button">取消</button>
+              <button id="bm-save" class="mini-btn primary" type="button">保存书签</button>
+            </div>
+          </div>
+          <div id="bm-list" class="bm-list"></div>
+        </section>
+
+        <section class="right-pane pane-vocab" id="rpanel-vocab" hidden>
+          <div class="side-head">
+            <span>生词本</span>
+            <span class="head-actions">
+              <button id="btn-review-panel" class="text-btn" title="按记忆曲线复习">复习</button>
+              <button id="btn-export" class="text-btn" title="导出 CSV">导出</button>
+            </span>
+          </div>
+          <div class="vocab-tools">
+            <input id="vocab-search" type="search" placeholder="筛选生词…">
+            <button id="btn-clear-vocab" class="text-btn danger" title="清空生词本">清空</button>
+          </div>
+          <div class="vocab-batch">
+            <label class="check-all"><input id="vocab-check-all" type="checkbox"><span>全选</span></label>
+            <span id="vocab-selected-count" class="muted"></span>
+            <button id="btn-del-selected" class="text-btn danger" disabled>删除所选</button>
+          </div>
+          <div id="vocab-list" class="vocab-list"></div>
+          <div class="side-tip small">双击正文中的生词可移出生词本；勾选左侧复选框可批量删除。「复习」按记忆曲线安排到期单词。</div>
+        </section>
+
+        <section class="right-pane pane-settings" id="rpanel-settings" hidden>
+          <div class="side-head"><span>阅读设置</span></div>
+          <div class="settings-form">
+            <label class="sfield"><span>正文字号 <em id="set-fontsize-val"></em></span>
+              <input id="set-fontsize" type="range" min="14" max="30" step="1">
+            </label>
+            <label class="sfield"><span>行间距 <em id="set-lineheight-val"></em></span>
+              <input id="set-lineheight" type="range" min="1.3" max="2.2" step="0.1">
+            </label>
+            <label class="sfield"><span>页面宽窄（每行显示） <em id="set-pagewidth-val"></em></span>
+              <input id="set-pagewidth" type="range" min="460" max="1040" step="20">
+            </label>
+            <label class="sfield"><span>译文字号 <em id="set-transfontsize-val"></em></span>
+              <input id="set-transfontsize" type="range" min="12" max="26" step="1">
+            </label>
+            <label class="sfield check"><input id="set-twopage" type="checkbox"><span>双页并排显示（左右两页，左右方向翻页）</span></label>
+            <label class="sfield"><span>朗读语速 <em id="set-rate-val"></em></span>
+              <input id="set-rate" type="range" min="0.6" max="1.4" step="0.1">
+            </label>
+            <label class="sfield"><span>单词发音口音</span>
+              <select id="set-accent"><option value="us">美式发音（US）</option><option value="uk">英式发音（UK）</option></select>
+            </label>
+            <label class="sfield"><span>阅读主题</span>
+              <select id="set-theme"><option value="paper">纸张白</option><option value="sepia">米黄</option><option value="night">夜间</option></select>
+            </label>
+            <label class="sfield check"><input id="set-gloss" type="checkbox"><span>行间中文注释（注音式排在单词上方）</span></label>
+            <label class="sfield check"><input id="set-online" type="checkbox"><span>在线词典补充（有道 / 欧路 / 海词 / Wiktionary）</span></label>
+            <div class="sfield"><span>段落译文</span>
+              <div class="muted small">点击段落末尾的「译」标签，译文显示在原文右侧，每段译文与原文开头基本对齐，滚动时同步移动；点下一段不会清除前面已显示的译文。译文栏顶部的「译文摘要卡」汇总所有已译段落，点卡片可跳回对应原文段落。可拖动原文与右侧栏之间的分隔线调整两边宽度（双击分隔线恢复默认）。</div>
+              <div class="trans-setting-actions">
+                <button id="btn-fold-all-trans" class="mini-btn" type="button">折叠全部译文</button>
+                <button id="btn-unfold-all-trans" class="mini-btn" type="button">展开全部译文</button>
+              </div>
+            </div>
+            <label class="sfield"><span>翻译服务</span>
+              <select id="set-translate">
+                <option value="auto">在线 API（MyMemory → Google 备用）</option>
+                <option value="google">在线 API（Google 非官方优先）</option>
+                <option value="local">本地引擎（自建 LibreTranslate / Argos）</option>
+              </select>
+            </label>
+            <div class="sfield" id="libre-setting">
+              <span>本地引擎地址 <em id="libre-status" class="libre-status"></em></span>
+              <div class="libre-row">
+                <input id="set-libre-url" type="text" placeholder="http://127.0.0.1:5000" spellcheck="false" autocomplete="off">
+                <button id="btn-libre-check" class="mini-btn" type="button">检测</button>
+              </div>
+              <div class="muted small">使用本地引擎前需先启动 LibreTranslate（如 <code>libretranslate --load-only en,zh --host 127.0.0.1 --port 5000</code>）。不走在线额度，译文与原文都只在本机处理；已保存的译文会继续保留显示。</div>
+            </div>
+            <div class="about">
+              词库：<a href="https://github.com/skywind3000/ECDICT" target="_blank" rel="noopener">ECDICT 开源英汉词典</a>（MIT，约 77 万词条）<br>
+              单词发音：有道词典真人发音（本地缓存，离线可重播），失败时回退系统语音<br>
+              在线英文释义：dictionaryapi.dev / Wiktionary（CC BY-SA 3.0）<br>
+              句子翻译：在线 API（MyMemory / Google 非官方），或本地 LibreTranslate（Argos 引擎）。
+            </div>
+          </div>
+        </section>
+      </aside>
+      <div id="right-resizer" class="pane-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整原文与右侧栏宽度" title="拖动调整原文与右侧栏宽度（双击恢复默认）"></div>
+    </div>
+
+    <section id="shelf-page" class="shelf-page" hidden>
+      <div class="shelf-inner">
+        <div class="shelf-page-head">
+          <div class="shelf-title">
+            <h1>我的书架</h1>
+            <p class="muted"><span id="book-count">0 本</span> · 点击封面即可打开阅读，可一次导入多本 EPUB</p>
+          </div>
+          <div class="shelf-actions">
+            <input id="shelf-filter" type="search" placeholder="搜索书名…" autocomplete="off">
+            <button id="shelf-import" class="btn primary">＋ 导入 EPUB</button>
+            <button id="shelf-close" class="btn ghost">返回阅读</button>
+          </div>
+        </div>
+        <div id="shelf-grid" class="shelf-grid"></div>
+        <div id="shelf-empty" class="shelf-empty" hidden>
+          <div class="shelf-empty-mark">E</div>
+          <h2>书架还是空的</h2>
+          <p>导入本地 EPUB 英文书，开始沉浸式精读。</p>
+          <button id="shelf-empty-import" class="btn primary">＋ 导入 EPUB</button>
+        </div>
+      </div>
+    </section>
+
+    <footer class="statusbar">
+      <span id="status-book">未打开书籍</span>
+      <span id="status-progress">阅读进度 0%</span>
+      <span id="status-dict">离线词库加载中…</span>
+      <span class="status-right">数据保存在 D:\temp3\epub-reader</span>
+    </footer>
+  </div>
+
+  <div id="review-modal" class="modal review-modal" hidden>
+    <div class="modal-card review-card">
+      <div class="modal-head">
+        <strong>记忆曲线复习</strong>
+        <button id="review-close" class="close-btn" title="关闭">×</button>
+      </div>
+      <div id="review-body" class="review-body"></div>
+    </div>
+  </div>
+
+  <script src="vendor/jszip.min.js"></script>
+  <script src="vendor/epub.min.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

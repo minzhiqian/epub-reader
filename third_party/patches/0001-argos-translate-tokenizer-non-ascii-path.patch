@@ -1,0 +1,17 @@
+--- a/argostranslate/tokenizer.py
++++ b/argostranslate/tokenizer.py
+@@ -19,7 +19,13 @@
+ 
+     def lazy_processor(self) -> spm.SentencePieceProcessor:
+         if self.processor is None:
+-            self.processor = spm.SentencePieceProcessor(model_file=str(self.model_file))
++            # sentencepiece 的 C++ 接口在 Windows 下无法打开含非 ASCII 字符的路径；
++            # 改由 Python 读取模型字节再反序列化，保证程序放在任意中文/空格路径下都能使用。
++            try:
++                model_bytes = Path(self.model_file).read_bytes()
++                self.processor = spm.SentencePieceProcessor(model_proto=model_bytes)
++            except Exception:
++                self.processor = spm.SentencePieceProcessor(model_file=str(self.model_file))
+         return self.processor
+ 
+     def encode(self, sentence: str) -> List[str]:
