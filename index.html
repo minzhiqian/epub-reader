@@ -79,6 +79,25 @@
           <div class="empty-meta" id="dict-meta">正在加载离线词库…</div>
         </div>
 
+        <!-- 底部全书章节导航：左侧进度条按章节分段显示全书位置，可点击/拖动跳章 -->
+        <div id="book-nav" class="book-nav" hidden>
+          <button id="bn-prev" class="bn-step" type="button" title="上一章" aria-label="上一章">‹</button>
+          <div class="bn-main">
+            <div id="bn-track" class="bn-track" role="slider" tabindex="0" aria-label="全书章节位置" aria-valuemin="1" aria-valuemax="1" aria-valuenow="1">
+              <div id="bn-fill" class="bn-fill"></div>
+              <div id="bn-segs" class="bn-segs"></div>
+              <div id="bn-thumb" class="bn-thumb"></div>
+              <div id="bn-tip" class="bn-tip" hidden></div>
+            </div>
+            <div class="bn-meta">
+              <span id="bn-chapter" class="bn-chapter">第 1 / 1 章</span>
+              <span id="bn-title" class="bn-title"></span>
+              <span id="bn-pct" class="bn-pct">全书 0%</span>
+            </div>
+          </div>
+          <button id="bn-next" class="bn-step" type="button" title="下一章" aria-label="下一章">›</button>
+        </div>
+
         <div id="selection-toolbar" class="floating selection-toolbar" hidden>
           <button id="sel-translate" class="float-btn">翻译</button>
           <button id="sel-word" class="float-btn">查词</button>
@@ -157,6 +176,12 @@
               <span id="trans-cards-count" class="tc-count"></span>
               <span class="tc-tip">点卡片跳到原文段落</span>
             </button>
+            <div id="tc-batch" class="tc-batch" hidden>
+              <label class="tc-all"><input id="tc-check-all" type="checkbox"><span>全选</span></label>
+              <span id="tc-selected-count" class="tc-selected-count"></span>
+              <button id="tc-del-selected" class="text-btn danger" type="button" disabled>删除所选</button>
+              <button id="tc-del-all" class="text-btn danger" type="button" disabled>清空全部</button>
+            </div>
             <div id="trans-cards-list" class="trans-cards-list"></div>
           </div>
         </section>
@@ -272,6 +297,7 @@
           </div>
           <div class="shelf-actions">
             <input id="shelf-filter" type="search" placeholder="搜索书名…" autocomplete="off">
+            <button id="shelf-view-toggle" class="btn ghost" type="button" title="切换封面展示 / 列表展示">☰ 列表</button>
             <button id="shelf-import" class="btn primary">＋ 导入 EPUB</button>
             <button id="shelf-close" class="btn ghost">返回阅读</button>
           </div>
@@ -301,6 +327,26 @@
         <button id="review-close" class="close-btn" title="关闭">×</button>
       </div>
       <div id="review-body" class="review-body"></div>
+    </div>
+  </div>
+
+  <div id="trans-edit-modal" class="modal trans-edit-modal" hidden>
+    <div class="modal-card trans-edit-card">
+      <div class="modal-head">
+        <strong>编辑段落译文</strong>
+        <button id="trans-edit-close" class="close-btn" type="button" title="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="te-label muted">原文段落</div>
+        <div id="trans-edit-original" class="te-original"></div>
+        <label class="te-label" for="trans-edit-text">译文（可直接修改）</label>
+        <textarea id="trans-edit-text" rows="5" placeholder="输入译文…"></textarea>
+        <div class="te-hint muted">Ctrl + Enter 保存 · Esc 取消；保存后同步更新右侧译文栏与已保存译文</div>
+      </div>
+      <div class="te-foot">
+        <button id="trans-edit-cancel" class="mini-btn" type="button">取消</button>
+        <button id="trans-edit-save" class="mini-btn primary" type="button">保存译文</button>
+      </div>
     </div>
   </div>
 

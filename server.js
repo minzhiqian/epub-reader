@@ -400,33 +400,157 @@ function mergeWordResult(local, online, requested) {
   return out;
 }
 
-function splitForTranslation(text) {
-  const parts = [];
-  const raw = String(text || '').replace(/\s+/g, ' ').trim();
-  const sentences = raw.match(/[^.!?。！？]+[.!?。！？]*\s*/g) || [raw];
-  let buf = '';
-  for (const s of sentences) {
-    if (Buffer.byteLength(buf + s, 'utf8') > 420 && buf) {
-      parts.push(buf.trim());
-      buf = '';
+// 常见缩写：句点后不切开（Mr. / Dr. / e.g. 等）
+const SENTENCE_ABBREVIATIONS = new Set([
+  'mr', 'mrs', 'ms', 'dr', 'prof', 'sr', 'jr', 'st', 'vs', 'etc', 'eg', 'ie', 'no', 'fig',
+  'vol', 'ch', 'pp', 'p', 'ed', 'eds', 'inc', 'ltd', 'co', 'corp', 'dept', 'univ', 'approx',
+  'min', 'max', 'jan', 'feb', 'mar', 'apr', 'jun', 'jul', 'aug', 'sep', 'sept', 'oct', 'nov', 'dec',
+  'mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun', 'mt', 'ft', 'gen', 'gov', 'sen', 'rep', 'capt',
+  'col', 'lt', 'sgt', 'rev', 'hon', 'pres', 'supt', 'det',
+]);
+
+// 按句子边界切分（保留缩写、小数、首字母缩写与连写标点，不把句子拆散）
+function splitSentences(text) {
+  const s = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!s) return [];
+  const out = [];
+  const n = s.length;
+  let start = 0;
+  let i = 0;
+  const isCjkEnd = (ch) => ch === '。' || ch === '！' || ch === '？' || ch === '…';
+  const isEndChar = (ch) => ch === '.' || ch === '!' || ch === '?' || isCjkEnd(ch);
+  while (i < n) {
+    if (!isEndChar(s[i])) { i += 1; continue; }
+    let j = i;
+    while (j + 1 < n && isEndChar(s[j + 1])) j += 1;
+    let k = j + 1;
+    while (k < n && /["'”’」』）)\]】]/.test(s[k])) k += 1;
+    const hadSpace = k < n && /\s/.test(s[k]);
+    let nextCh = '';
+    if (k < n) {
+      const m = s.slice(k).match(/^\s*([\s\S])/);
+      nextCh = m ? m[1] : '';
     }
-    if (Buffer.byteLength(s, 'utf8') > 420) {
-      const words = s.split(/\s+/);
-      let piece = '';
-      for (const w of words) {
-        if (Buffer.byteLength(piece + ' ' + w, 'utf8') > 420 && piece) {
-          parts.push(piece.trim());
-          piece = '';
-        }
-        piece += `${piece ? ' ' : ''}${w}`;
-      }
-      if (piece) parts.push(piece.trim());
-    } else {
-      buf += s;
+    let boundary = true;
+    if (isCjkEnd(s[i])) {
+      boundary = true;
+    } else if (nextCh && !hadSpace) {
+      // 标点后无空格紧接文字（小数、网址、U.S.A 之类）不切开
+      boundary = false;
+    } else if (s[i] === '.') {
+      const before = s.slice(0, i);
+      const last = (before.match(/([A-Za-z][A-Za-z.]*)$/) || [])[1] || '';
+      const token = last.replace(/\./g, '').toLowerCase();
+      if (j > i) boundary = true; // 省略号 ... 视为句末
+      else if (last && /^[A-Za-z]$/.test(last)) boundary = false; // 人名首字母缩写
+      else if (last && /^(?:[A-Za-z]\.)+[A-Za-z]$/.test(last)) boundary = false; // e.g. / i.e. / U.S
+      else if (token && SENTENCE_ABBREVIATIONS.has(token)) boundary = false; // Mr. / Dr. / etc.
+      else if (nextCh && /[a-z]/.test(nextCh)) boundary = false; // 句点后接小写，多半不是句末
+    }
+    if (boundary) {
+      const piece = s.slice(start, k).trim();
+      if (piece) out.push(piece);
+      start = k;
+      i = k;
+      continue;
+    }
+    i = j + 1;
+  }
+  const tail = s.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+// 单句过长时再按从句标点切分（尽量保留完整的短语）
+function splitClauses(text) {
+  const s = String(text || '');
+  const out = [];
+  let cur = '';
+  for (let i = 0; i < s.length; i += 1) {
+    cur += s[i];
+    if (/[,;:，；：、—–]/.test(s[i])) {
+      while (i + 1 < s.length && /\s/.test(s[i + 1])) { i += 1; cur += s[i]; }
+      const t = cur.trim();
+      if (t) out.push(t);
+      cur = '';
     }
   }
-  if (buf.trim()) parts.push(buf.trim());
+  const tail = cur.trim();
+  if (tail) out.push(tail);
+  return out.length ? out : [s.trim()];
+}
+
+function makeChunkFits(options = {}) {
+  const maxChars = Math.max(80, Number(options.maxChars) || 900);
+  const maxBytes = Math.max(0, Number(options.maxBytes) || 0);
+  return (s) => s.length <= maxChars && (!maxBytes || Buffer.byteLength(s, 'utf8') <= maxBytes);
+}
+
+// 长段落拆分：先按句子合并成不超过上限的片段，绝不把正常句子拆散；
+// 只有单句本身超限时才按从句 -> 单词 -> 字符逐级切分。
+function splitForTranslation(text, options = {}) {
+  const raw = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return [];
+  const fits = makeChunkFits(options);
+  const units = [];
+  const addUnit = (rawUnit) => {
+    const u = String(rawUnit || '').trim();
+    if (u) units.push(u);
+  };
+  const splitChars = (piece) => {
+    let buf = '';
+    for (const ch of piece) {
+      if (buf && !fits(buf + ch)) { addUnit(buf); buf = ch; } else buf += ch;
+    }
+    if (buf) addUnit(buf);
+  };
+  const splitWords = (piece) => {
+    const words = piece.split(/\s+/).filter(Boolean);
+    if (words.length <= 1) { splitChars(piece); return; }
+    let buf = '';
+    for (const w of words) {
+      if (!fits(w)) {
+        if (buf) { addUnit(buf); buf = ''; }
+        splitChars(w);
+        continue;
+      }
+      const cand = buf ? `${buf} ${w}` : w;
+      if (buf && !fits(cand)) { addUnit(buf); buf = w; } else buf = cand;
+    }
+    if (buf) addUnit(buf);
+  };
+
+  splitSentences(raw).forEach((sentence) => {
+    if (fits(sentence)) { addUnit(sentence); return; }
+    splitClauses(sentence).forEach((clause) => {
+      if (fits(clause)) addUnit(clause);
+      else splitWords(clause);
+    });
+  });
+
+  const parts = [];
+  let buf = '';
+  units.forEach((u) => {
+    const cand = buf ? `${buf} ${u}` : u;
+    if (buf && !fits(cand)) { parts.push(buf); buf = u; } else buf = cand;
+  });
+  if (buf) parts.push(buf);
   return parts.length ? parts : [raw];
+}
+
+// 拼接分段译文：中文之间不额外插入空格，英文等保留空格
+function joinTranslatedParts(parts) {
+  const cjk = /[\u2e80-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
+  let out = '';
+  (parts || []).forEach((raw) => {
+    const t = String(raw || '').trim();
+    if (!t) return;
+    if (!out) { out = t; return; }
+    const a = out[out.length - 1];
+    const b = t[0];
+    out += ((cjk.test(a) || cjk.test(b)) ? '' : ' ') + t;
+  });
+  return out;
 }
 
 async function translateWithMyMemory(text) {
@@ -518,7 +642,8 @@ async function translateText(text, preferred = 'auto', options = {}) {
   const libreUrl = normalizeLibreUrl(options.libreUrl || options.baseUrl || DEFAULT_LIBRE_URL);
   const nocache = !!options.nocache;
   const cacheTag = pref === 'local' ? `local@${libreUrl}` : pref;
-  const key = `tr:${cacheTag}:${crypto.createHash('sha1').update(q).digest('hex')}`;
+  // v2：改为按句拆分长段落，旧缓存键不再复用，避免继续返回此前被截断的译文
+  const key = `tr2:${cacheTag}:${crypto.createHash('sha1').update(q).digest('hex')}`;
   if (!nocache) {
     const cached = cacheGet('trans_cache', key, 60 * 24 * 3600 * 1000);
     if (cached) {
@@ -527,7 +652,12 @@ async function translateText(text, preferred = 'auto', options = {}) {
     }
   }
 
-  const chunks = splitForTranslation(q);
+  // 各引擎单次请求的文本上限：按句分组，避免过长导致丢句/丢词
+  const chunkOptionsByProvider = {
+    local: { maxChars: 900 },
+    google: { maxChars: 900 },
+    mymemory: { maxChars: 420, maxBytes: 420 },
+  };
   const providers = pref === 'local'
     ? [{ name: 'local', run: (chunk) => translateWithLibre(chunk, libreUrl) }]
     : pref === 'google'
@@ -544,14 +674,16 @@ async function translateText(text, preferred = 'auto', options = {}) {
   let result = null;
   for (const provider of providers) {
     try {
+      const chunks = splitForTranslation(q, chunkOptionsByProvider[provider.name] || {});
       const translated = [];
       let source = '';
       for (const chunk of chunks) {
         const r = await provider.run(chunk);
-        translated.push(r.text);
-        source = r.source || source;
+        if (r && r.text) translated.push(r.text);
+        source = r?.source || source;
       }
-      result = { text: translated.join(' '), source, provider: pref };
+      if (!translated.length) throw new Error('翻译结果为空');
+      result = { text: joinTranslatedParts(translated), source, provider: pref, parts: chunks.length };
       break;
     } catch (err) {
       lastError = err;
@@ -741,7 +873,7 @@ const server = http.createServer(async (req, res) => {
     // ---------- 翻译 ----------
     if (p === '/api/translate' && req.method === 'POST') {
       const body = await readJsonBody(req);
-      const text = String(body.q || '').slice(0, 3000);
+      const text = String(body.q || '').slice(0, 12000);
       const result = await translateText(text, body.provider || 'auto', { libreUrl: body.libreUrl || body.baseUrl, nocache: !!body.force });
       return json(res, 200, result);
     }
@@ -849,7 +981,15 @@ const server = http.createServer(async (req, res) => {
       }
       if (req.method === 'PATCH') {
         const body = await readJsonBody(req);
-        books[idx] = { ...books[idx], ...body, id: books[idx].id, fileName: books[idx].fileName };
+        const patch = { ...body };
+        if (patch.cover !== undefined) {
+          const cover = String(patch.cover || '');
+          // 只接受内嵌图片的 data URL，限制大小避免 books.json 被异常数据撑大
+          if (!/^data:image\/(?:png|jpe?g|webp|gif|bmp|svg\+xml)[;,]/.test(cover) || cover.length > 1600000) {
+            delete patch.cover;
+          }
+        }
+        books[idx] = { ...books[idx], ...patch, id: books[idx].id, fileName: books[idx].fileName };
         writeJsonAtomic(BOOKS_META, books);
         return json(res, 200, { book: books[idx] });
       }
