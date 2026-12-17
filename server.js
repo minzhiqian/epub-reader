@@ -752,8 +752,8 @@ function readBody(req, limit = 12 * 1024 * 1024) {
   });
 }
 
-async function readJsonBody(req) {
-  const buf = await readBody(req, 4 * 1024 * 1024);
+async function readJsonBody(req, limit = 4 * 1024 * 1024) {
+  const buf = await readBody(req, limit);
   return JSON.parse(buf.toString('utf8') || '{}');
 }
 
@@ -912,7 +912,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p === '/api/state' && req.method === 'POST') {
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, 16 * 1024 * 1024);
       const current = readJsonFile(STATE_FILE, {});
       const merged = { ...current, ...body };
       writeJsonAtomic(STATE_FILE, merged);
