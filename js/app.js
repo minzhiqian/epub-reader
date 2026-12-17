@@ -17,6 +17,7 @@
     accent: 'us',
     translateProvider: 'local',
     libreUrl: 'http://127.0.0.1:5000',
+    translateEmail: '',
     transFontSize: 15,
     transCardsCollapsed: false,
     rightWidth: 0,
@@ -1967,6 +1968,10 @@
     return String(state.settings.libreUrl || '').trim() || 'http://127.0.0.1:5000';
   }
 
+  function myMemoryEmail() {
+    return String(state.settings.translateEmail || '').trim().slice(0, 200);
+  }
+
   function translateProvider() {
     const p = state.settings.translateProvider || 'auto';
     return ['auto', 'google', 'local'].includes(p) ? p : 'auto';
@@ -1996,6 +2001,10 @@
     if (eng) eng.value = p;
     const input = $('#set-libre-url');
     if (input && document.activeElement !== input) input.value = libreBaseUrl();
+    const mmEmail = $('#set-mymemory-email');
+    if (mmEmail && document.activeElement !== mmEmail) mmEmail.value = myMemoryEmail();
+    const mmSetting = $('#mm-email-setting');
+    if (mmSetting) mmSetting.hidden = p === 'local';
   }
 
   async function checkLibreStatus(opts = {}) {
@@ -2039,6 +2048,7 @@
       try {
         const payload = { q, provider };
         if (provider === 'local') payload.libreUrl = libreBaseUrl();
+        else if (myMemoryEmail()) payload.email = myMemoryEmail();
         if (opts.force) payload.force = true;
         const result = await api('/api/translate', {
           method: 'POST',
@@ -5225,6 +5235,19 @@
       };
       libreUrlInput.onchange = applyLibreUrl;
       libreUrlInput.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); libreUrlInput.blur(); } };
+    }
+    const mmEmailInput = $('#set-mymemory-email');
+    if (mmEmailInput) {
+      const applyEmail = () => {
+        const v = String(mmEmailInput.value || '').trim().slice(0, 200);
+        mmEmailInput.value = v;
+        if (state.settings.translateEmail === v) return;
+        state.settings.translateEmail = v;
+        saveState();
+        if (v && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) toast('邮箱格式可能不正确，MyMemory 可能不会提高额度');
+      };
+      mmEmailInput.onchange = applyEmail;
+      mmEmailInput.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); mmEmailInput.blur(); } };
     }
     const libreCheckBtn = $('#btn-libre-check');
     if (libreCheckBtn) libreCheckBtn.onclick = () => checkLibreStatus();
