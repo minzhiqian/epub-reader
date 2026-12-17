@@ -23,6 +23,7 @@
     paraTransMode: 'fold',
     leftCollapsed: false,
     rightCollapsed: false,
+    shelfView: 'grid',
   };
 
   const TAG_NAMES = {
@@ -91,6 +92,7 @@
     bookmarks: [],
     activeTransCardKey: '',
     transOpenChapters: new Set(),
+    transSelected: new Set(),
     rightTab: 'dict',
     tocPinKey: '',
     tocPinUntil: 0,
@@ -103,11 +105,20 @@
   let vocabVersion = 1;
   let scrollRaf = 0;
   let relocateTimer = 0;
-  let boundaryTimer = 0;
-  let boundaryLoadTimer = 0;
   let wheelLockUntil = 0;
   let wheelAcc = 0;
   let wheelResetTimer = 0;
+  // 章节导航状态：翻到章节边界后进入下一章/上一章、拖动底部章节条
+  let chapterNavLockUntil = 0;
+  let chapterNavPending = false;
+  let chapterBoundaryAcc = 0;
+  let chapterBoundaryTimer = 0;
+  let navDrag = null;
+  let navBuiltFor = '';
+  let navLastIdx = -1;
+  let popoverSeq = 0;
+  let transEditKey = '';
+  let coverBackfillRunning = false;
   let pendingAnchor = null;
   let anchorTries = 0;
   // 纵向连续滚动读位：记录最近一次 epub.js 上报的位置
@@ -477,7 +488,10 @@
             try { v.expand?.(true); } catch (_) { /* ignore */ }
           });
           m?.check?.();
+          scheduleLocationUpdate();
+          updateBookNav();
         } catch (_) { /* ignore */ }
+        scheduleParaLayout();
       }, 30);
     }
   }
@@ -499,9 +513,10 @@
     const raw = Number(state.settings.rightWidth) || 0;
     if (!raw || state.settings.rightCollapsed) {
       ws.style.removeProperty('--right-w');
-      return;
+    } else {
+      ws.style.setProperty('--right-w', `${clampRightWidth(raw)}px`);
     }
-    ws.style.setProperty('--right-w', `${clampRightWidth(raw)}px`);
+    syncShelfSidebarSpace();
   }
 
   function applyPanelLayout() {
@@ -772,7 +787,7 @@
   // ---------------------------------------------------------------- paragraph translation
   function paragraphText(block) {
     try {
-      return plainTextOf(block).replace(/\s+/g, ' ').trim().slice(0, 3000);
+      return plainTextOf(block).replace(/\s+/g, ' ').trim().slice(0, 12000);
     } catch (_) {
       return '';
     }
@@ -1109,6 +1124,48 @@
     else if (cr.bottom > lr.bottom) list.scrollTop += (cr.bottom - lr.bottom) + 4;
   }
 
+  // 解析 CFI 为数字路径，用于按原文出现顺序排序摘要卡（同一章节内）
+  function cfiOrderKey(cfi) {
+    const raw = String(cfi || '').trim();
+    if (!raw) return null;
+    const body = raw.replace(/^epubcfi\(/, '').replace(/\)$/, '');
+    const nums = [];
+    body.split('!').forEach((side, si) => {
+      const path = side.split(',')[0].replace(/\[[^\]]*\]/g, '');
+      if (si > 0) nums.push(-1);
+      path.split('/').filter((x) => x !== '').forEach((x) => {
+        const n = parseInt(x, 10);
+        nums.push(Number.isFinite(n) ? n : 0);
+      });
+    });
+    return nums.length ? nums : null;
+  }
+
+  function compareCfiOrder(a, b) {
+    const ka = cfiOrderKey(a);
+    const kb = cfiOrderKey(b);
+    if (!ka || !kb) return null;
+    const len = Math.min(ka.length, kb.length);
+    for (let i = 0; i < len; i += 1) {
+      if (ka[i] !== kb[i]) return ka[i] - kb[i];
+    }
+    return ka.length - kb.length;
+  }
+
+  // 摘要卡排序：按原文段落出现位置；缺少定位信息时退回添加顺序
+  function compareTransCardOrder(a, b) {
+    const la = a.entry.loc || {};
+    const lb = b.entry.loc || {};
+    if (la.href && lb.href && tocPathKey(la.href) !== tocPathKey(lb.href)) {
+      const oa = chapterInfoForHref(la.href, '').order;
+      const ob = chapterInfoForHref(lb.href, '').order;
+      if (oa !== ob) return oa - ob;
+    }
+    const byCfi = compareCfiOrder(la.cfi, lb.cfi);
+    if (byCfi !== null && byCfi !== 0) return byCfi;
+    return a.idx - b.idx;
+  }
+
   function transCardGroups() {
     const entries = state.paraEntries || [];
     const cur = currentChapterInfo();
@@ -1129,6 +1186,8 @@
       g.current = !!cur.key && g.key === cur.key;
       if (g.current && cur.label && g.label === '正文') g.label = cur.label;
       if (g.current && cur.label) g.label = cur.label;
+      // 组内按原文位置排序；idx 保留为翻译添加的先后顺序，供卡片序号标签使用
+      g.entries.sort(compareTransCardOrder);
     });
     groups.sort((x, y) => (x.order - y.order) || String(x.key).localeCompare(String(y.key)));
     return groups;
@@ -1141,11 +1200,140 @@
     renderTransCards();
   }
 
+  function pruneTransSelected() {
+    const keys = new Set((state.paraEntries || []).map((e) => e.key));
+    Array.from(state.transSelected || []).forEach((k) => { if (!keys.has(k)) state.transSelected.delete(k); });
+  }
+
+  function updateTransBatchUI() {
+    const batch = $('#tc-batch');
+    const allChk = $('#tc-check-all');
+    const countEl = $('#tc-selected-count');
+    const delSel = $('#tc-del-selected');
+    const delAll = $('#tc-del-all');
+    const entries = state.paraEntries || [];
+    pruneTransSelected();
+    const selCount = entries.filter((e) => state.transSelected.has(e.key)).length;
+    if (batch) batch.hidden = entries.length === 0;
+    if (countEl) countEl.textContent = selCount ? `已选 ${selCount} 段` : '';
+    if (delSel) {
+      delSel.disabled = selCount === 0;
+      delSel.textContent = selCount ? `删除所选 (${selCount})` : '删除所选';
+    }
+    if (delAll) delAll.disabled = entries.length === 0;
+    if (allChk) {
+      allChk.disabled = entries.length === 0;
+      allChk.checked = entries.length > 0 && selCount === entries.length;
+      allChk.indeterminate = selCount > 0 && selCount < entries.length;
+    }
+  }
+
+  function setTransCardSelected(key, on) {
+    if (!key) return;
+    if (on) state.transSelected.add(key);
+    else state.transSelected.delete(key);
+    const card = document.querySelector(`#trans-cards-list .trans-card[data-key="${key}"]`);
+    if (card) card.classList.toggle('selected', !!on);
+    updateTransBatchUI();
+  }
+
+  // 删除译文条目的同时清理对应缓存，并保持右侧译文栏、段落「译」按钮状态同步
+  function deleteTransEntries(keys) {
+    const removedKeys = new Set((keys || []).filter(Boolean));
+    if (!removedKeys.size) return;
+    const removed = (state.paraEntries || []).filter((e) => removedKeys.has(e.key));
+    if (!removed.length) return;
+    state.paraEntries = (state.paraEntries || []).filter((e) => !removedKeys.has(e.key));
+    const stillTexts = new Set(state.paraEntries.map((e) => e.text));
+    removed.forEach((e) => {
+      if (!stillTexts.has(e.text)) delete state.translations[e.text];
+      state.transSelected.delete(e.key);
+    });
+    if (state.activeTransCardKey && removedKeys.has(state.activeTransCardKey)) state.activeTransCardKey = '';
+    if (transEditKey && removedKeys.has(transEditKey)) closeTransEditModal();
+    persistParaEntries();
+    syncParaButtons();
+    renderParaTransPane();
+    saveState();
+    toast(`已删除 ${removed.length} 段译文`);
+  }
+
+  function deleteSelectedTransEntries() {
+    const entries = state.paraEntries || [];
+    const keys = entries.filter((e) => state.transSelected.has(e.key)).map((e) => e.key);
+    if (!keys.length) { toast('请先勾选要删除的译文'); return; }
+    const msg = keys.length === entries.length
+      ? `确定删除全部 ${keys.length} 段译文？对应段落译文与已保存译文都会被清除，此操作不可恢复。`
+      : `确定删除所选的 ${keys.length} 段译文？对应段落译文会被清除，此操作不可恢复。`;
+    if (!confirm(msg)) return;
+    deleteTransEntries(keys);
+  }
+
+  function deleteAllTransEntries() {
+    const entries = state.paraEntries || [];
+    if (!entries.length) return;
+    if (!confirm(`确定删除全部 ${entries.length} 段译文？对应段落译文与已保存译文都会被清除，此操作不可恢复。`)) return;
+    deleteTransEntries(entries.map((e) => e.key));
+  }
+
+  function openTransEditModal(key) {
+    const entry = paraEntryOf(key);
+    if (!entry) return;
+    transEditKey = key;
+    $('#trans-edit-original').textContent = entry.text || '';
+    const ta = $('#trans-edit-text');
+    ta.value = entry.result?.text || '';
+    $('#trans-edit-modal').hidden = false;
+    setTimeout(() => {
+      try {
+        ta.focus();
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      } catch (_) { /* ignore */ }
+    }, 30);
+  }
+
+  function closeTransEditModal() {
+    const modal = $('#trans-edit-modal');
+    if (modal) modal.hidden = true;
+    transEditKey = '';
+  }
+
+  function saveTransEditDraft() {
+    const entry = paraEntryOf(transEditKey);
+    if (!entry) { closeTransEditModal(); return; }
+    const ta = $('#trans-edit-text');
+    const text = String(ta?.value || '').replace(/\r\n?/g, '\n').trim();
+    if (!text) {
+      toast('译文不能为空');
+      ta?.focus();
+      return;
+    }
+    if (text === String(entry.result?.text || '').trim()) {
+      closeTransEditModal();
+      return;
+    }
+    const prev = entry.result || {};
+    const result = { text, source: '手动编辑', provider: prev.provider || '', at: Date.now() };
+    entry.result = result;
+    entry.status = 'done';
+    entry.error = '';
+    entry.collapsed = false;
+    // 写入翻译缓存：重新打开书、刷新页面以及再次显示时都保留手工修改后的译文
+    state.translations[entry.text] = { ...result };
+    persistParaEntries();
+    syncParaButtons();
+    renderParaTransPane();
+    saveState();
+    closeTransEditModal();
+    toast('译文已保存');
+  }
+
   function renderTransCards() {
     const box = $('#trans-cards');
     const list = $('#trans-cards-list');
     if (!box || !list) return;
     const entries = state.paraEntries || [];
+    pruneTransSelected();
     const collapsed = !!state.settings.transCardsCollapsed;
     box.classList.toggle('collapsed', collapsed);
     const toggle = $('#trans-cards-toggle');
@@ -1156,9 +1344,11 @@
     }
     const count = $('#trans-cards-count');
     if (count) count.textContent = entries.length ? `${entries.length} 段` : '';
+    const prevScroll = list.scrollTop;
     list.innerHTML = '';
     if (!entries.length) {
       list.appendChild(el('div', 'tc-empty', '翻译过的段落会在这里生成可点选的摘要卡，点卡片即可跳回原文对应段落。'));
+      updateTransBatchUI();
       return;
     }
     const groups = transCardGroups();
@@ -1184,22 +1374,63 @@
 
       const cardsBox = el('div', 'tc-group-cards');
       group.entries.forEach(({ entry, idx }) => {
-        const card = el('button', 'trans-card');
-        card.type = 'button';
+        const card = el('div', `trans-card${entry.collapsed ? ' collapsed' : ''}${state.activeTransCardKey === entry.key ? ' active' : ''}${state.transSelected.has(entry.key) ? ' selected' : ''}`);
+        card.setAttribute('role', 'button');
+        card.tabIndex = 0;
         card.dataset.key = entry.key;
-        if (entry.collapsed) card.classList.add('collapsed');
-        if (state.activeTransCardKey === entry.key) card.classList.add('active');
+
+        const row = el('div', 'tc-row');
+        const check = el('input', 'tc-check');
+        check.type = 'checkbox';
+        check.checked = state.transSelected.has(entry.key);
+        check.title = '选择此段译文';
+        check.setAttribute('aria-label', `选择译文 ${idx + 1}`);
+        check.onclick = (e) => e.stopPropagation();
+        check.onchange = (e) => {
+          e.stopPropagation();
+          setTransCardSelected(entry.key, check.checked);
+        };
+        row.appendChild(check);
+        row.appendChild(el('span', 'tc-idx', String(idx + 1).padStart(2, '0')));
+        const acts = el('span', 'tc-card-acts');
+        const edit = el('button', 'tc-card-act tc-edit', '✎');
+        edit.type = 'button';
+        edit.title = '手动修改本段译文';
+        edit.setAttribute('aria-label', '手动修改本段译文');
+        edit.onclick = (e) => { e.stopPropagation(); openTransEditModal(entry.key); };
+        const del = el('button', 'tc-card-act tc-del', '×');
+        del.type = 'button';
+        del.title = '删除本段译文';
+        del.setAttribute('aria-label', '删除本段译文');
+        del.onclick = (e) => {
+          e.stopPropagation();
+          if (!confirm('确定删除这段译文？对应段落译文与已保存译文都会被清除，此操作不可恢复。')) return;
+          deleteTransEntries([entry.key]);
+        };
+        acts.append(edit, del);
+        row.appendChild(acts);
+        card.appendChild(row);
+
         const full = transCardSummary(entry);
         const summary = full.length > 34 ? `${full.slice(0, 34)}…` : full;
-        card.appendChild(el('span', 'tc-idx', String(idx + 1).padStart(2, '0')));
-        card.appendChild(el('span', 'tc-text', summary));
-        card.title = `${entry.collapsed ? '译文已折叠 · ' : ''}${full.slice(0, 220)}\n点击跳到原文对应段落`;
-        card.onclick = () => focusTransEntry(entry.key);
+        card.appendChild(el('div', 'tc-text', summary));
+        card.title = `${entry.collapsed ? '译文已折叠 · ' : ''}${full.slice(0, 220)}\n点击跳到原文对应段落；✎ 修改译文，× 删除`;
+        const activate = () => focusTransEntry(entry.key);
+        card.onclick = (e) => {
+          if (e.target.closest('.tc-check, .tc-card-act')) return;
+          activate();
+        };
+        card.onkeydown = (e) => {
+          if (e.target !== card) return;
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); activate(); }
+        };
         cardsBox.appendChild(card);
       });
       wrap.appendChild(cardsBox);
       list.appendChild(wrap);
     });
+    updateTransBatchUI();
+    list.scrollTop = prevScroll;
   }
 
   // 将对应原文段落滚动到阅读区顶部附近
@@ -1570,6 +1801,84 @@
     node.style.top = `${Math.max(8, Math.min(top, pane.height - h - 8))}px`;
   }
 
+  // 词典小框定位：围绕当前段落寻找完全落在段落之外的空白（下 / 上 / 右 / 左），
+  // 优先保证不遮挡正在查的单词与整段正文，避免影响双击与划选。
+  function placeWordPopover(node, blockRect) {
+    if (!blockRect) return;
+    const pane = paneRect();
+    if (!pane.width || !pane.height) return;
+    const pad = 8;
+    const gap = 8;
+    const W = pane.width;
+    const H = pane.height;
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const bl = clamp(blockRect.left - pane.left, 0, W);
+    const br = clamp(blockRect.right - pane.left, 0, W);
+    const bt = clamp(blockRect.top - pane.top, 0, H);
+    const bb = clamp(blockRect.bottom - pane.top, 0, H);
+
+    node.style.width = '';
+    node.style.maxHeight = '';
+    node.style.left = '0px';
+    node.style.top = '0px';
+    const wantW = Math.min(node.offsetWidth || 380, Math.max(160, W - pad * 2));
+    const wantH = Math.min(node.offsetHeight || 220, Math.max(120, H - pad * 2));
+
+    // 四块位于段落之外的空白区域（阅读区坐标）
+    const regions = [
+      { key: 'below', x: pad, y: bb + gap, w: W - pad * 2, h: H - pad - (bb + gap), order: 0 },
+      { key: 'above', x: pad, y: pad, w: W - pad * 2, h: bt - gap - pad, order: 1 },
+      { key: 'right', x: br + gap, y: pad, w: W - pad - (br + gap), h: H - pad * 2, order: 2 },
+      { key: 'left', x: pad, y: pad, w: bl - gap - pad, h: H - pad * 2, order: 3 },
+    ];
+
+    const MIN_W = 132;
+    const MIN_H = 92;
+    let best = null;
+    let bestScore = -Infinity;
+    regions.forEach((r) => {
+      if (r.w < MIN_W || r.h < MIN_H) return;
+      const cw = Math.min(wantW, r.w);
+      const ch = Math.min(wantH, r.h);
+      const cover = (cw * ch) / Math.max(1, wantW * wantH);
+      const fitBonus = (cw >= wantW && ch >= wantH) ? 0.22 : 0;
+      // 同等条件下略偏好下方 / 上方，横向空间足够时再选左右两侧
+      const score = cover + fitBonus - r.order * 0.03;
+      if (score > bestScore) {
+        bestScore = score;
+        best = { ...r, cw };
+      }
+    });
+
+    if (!best) {
+      // 极端情况：段落几乎占满整个阅读区。把浮框缩到最小并尽量贴近段落边缘，减少遮挡
+      const fallback = regions.slice().sort((a, b) => (b.w * b.h) - (a.w * a.h))[0];
+      best = { ...fallback, cw: Math.max(150, Math.min(wantW, Math.max(fallback.w, 150))) };
+    }
+
+    const cw = Math.round(Math.max(140, Math.min(best.cw || wantW, W - pad * 2)));
+    const maxH = Math.round(Math.max(80, Math.min(best.h || (H - pad * 2), H - pad * 2)));
+    let left;
+    if (best.key === 'right') left = br + gap;
+    else if (best.key === 'left') left = bl - gap - cw;
+    else left = bl; // 下方 / 上方：与段落左边缘对齐
+    left = clamp(left, pad, Math.max(pad, W - pad - cw));
+
+    node.style.width = cw < 379 ? `${cw}px` : '';
+    node.style.maxHeight = `${maxH}px`;
+    node.style.overflowY = 'auto';
+    node.style.left = `${Math.round(left)}px`;
+
+    // 应用宽度后实际高度可能因换行变化，重新量一次再做上下定位
+    const actualH = Math.min(maxH, Math.max(40, node.offsetHeight || wantH));
+    let top;
+    if (best.key === 'below') top = bb + gap;
+    else if (best.key === 'above') top = bt - gap - actualH;
+    else top = bt + ((bb - bt) - actualH) / 2;
+    top = clamp(top, pad, Math.max(pad, H - pad - actualH));
+    node.style.top = `${Math.round(top)}px`;
+  }
+
   // ---------------------------------------------------------------- word lookup / popover
   function libreBaseUrl() {
     return String(state.settings.libreUrl || '').trim() || 'http://127.0.0.1:5000';
@@ -1867,7 +2176,7 @@
 
     if (!opts.side) {
       pop.hidden = false;
-      if (pos) placeFloating(pop, pos);
+      if (pos) placeWordPopover(pop, pos);
     }
   }
 
@@ -1897,19 +2206,48 @@
     }
   }
 
-  // 阅读区不再弹出词典浮窗（会遮挡正文并干扰双击选词），查词结果统一显示在右侧词典栏
+  // 单击查词：在段落外侧显示词典小框；右侧栏同步内容但保持原选项卡与折叠状态，不强制跳转到词典
   async function showWordPopover(word, pos, context, opts = {}) {
     const key = wordKey(word);
     if (!key) return;
-    hidePopover();
-    await showSideLookup(word, { phrase: opts.phrase, context, analyze: opts.analyze });
+    const token = ++popoverSeq;
+    const pop = $('#word-popover');
+    state.popoverWord = key;
+    state.popoverState = null;
+    pop.innerHTML = '';
+    pop.appendChild(el('div', 'wp-loading', `正在查询「${key}」…`));
+    pop.hidden = false;
+    pop.style.maxHeight = '';
+    placeWordPopover(pop, pos);
+
+    const sideBox = $('#side-dict');
+    if (sideBox) {
+      sideBox.innerHTML = '';
+      sideBox.appendChild(el('div', 'side-placeholder', `正在查询「${key}」…`));
+    }
+
+    try {
+      const info = (opts.phrase || isPhraseKey(key)) ? await fetchPhraseInfo(key) : await fetchWord(key);
+      if (token !== popoverSeq) return;
+      renderPopover(info, key, pos, context || '');
+      if (sideBox) renderSideDict(info, key, context || '');
+      if (opts.analyze !== false) analyzeWord(key, info, context || '');
+    } catch (err) {
+      if (token !== popoverSeq) return;
+      pop.innerHTML = '';
+      pop.appendChild(el('div', 'wp-empty', `查询失败：${err?.message || err}`));
+      placeWordPopover(pop, pos);
+    }
   }
 
   async function showSideLookup(raw, opts = {}) {
     const key = wordKey(raw);
     if (!key) return;
-    if (state.settings.rightCollapsed) setPanelCollapsed('right', false);
-    switchRightTab('dict');
+    // 仅显式查词（工具栏 / 划选查词 / 词典栏搜索）才切换并展开词典栏；单击查词保持原选项卡
+    if (opts.keepTab !== true) {
+      if (state.settings.rightCollapsed) setPanelCollapsed('right', false);
+      switchRightTab('dict');
+    }
     const box = $('#side-dict');
     box.innerHTML = '';
     box.appendChild(el('div', 'side-placeholder', `正在查询「${key}」…`));
@@ -1924,7 +2262,9 @@
   }
 
   function hidePopover() {
+    popoverSeq += 1;
     $('#word-popover').hidden = true;
+    $('#word-popover').style.maxHeight = '';
     state.popoverWord = '';
     state.popoverState = null;
   }
@@ -2409,6 +2749,7 @@
       scheduleParaLayout();
     }
     if (tab === 'bookmarks') renderBookmarks();
+    syncShelfSidebarSpace();
   }
 
   // ---------------------------------------------------------------- bookmarks
@@ -2898,6 +3239,13 @@
     return '';
   }
 
+  // 找到点击位置所在的段落块，用于把查词小框放在段落之外，不遮挡当前单词与段落
+  function lookupBlockOf(node) {
+    const elem = node?.nodeType === 1 ? node : node?.parentElement;
+    if (!elem) return null;
+    return elem.closest('p, li, blockquote, h1, h2, h3, h4, h5, h6, dd, figcaption, td, pre') || elem;
+  }
+
   // 从点击事件解析单词：已标注的词直接取 data-word，普通正文按坐标取词
   function wordFromEvent(doc, ev) {
     const target = ev.target?.nodeType === 1 ? ev.target : ev.target?.parentElement;
@@ -2941,7 +3289,8 @@
     ev.preventDefault();
     hideSelectionToolbar();
     resetSelectionState();
-    const pos = viewportRectOf(anchor || target);
+    const block = lookupBlockOf(anchor || target);
+    const pos = viewportRectOf(block || anchor || target);
     const context = getContextSentence(anchor || target, word);
     showWordPopover(word, pos, context);
     speakWord(word);
@@ -3143,6 +3492,280 @@
     build(tr, defs);
   }
 
+  // ---------------------------------------------------------------- shelf covers / view
+  function mimeOfZipPath(p) {
+    const ext = String(p || '').toLowerCase().split('.').pop();
+    return ext === 'png' ? 'image/png'
+      : ext === 'webp' ? 'image/webp'
+        : ext === 'gif' ? 'image/gif'
+          : ext === 'bmp' ? 'image/bmp'
+            : ext === 'svg' ? 'image/svg+xml'
+              : 'image/jpeg';
+  }
+
+  async function blobToCoverDataUrl(blob) {
+    const url = URL.createObjectURL(blob);
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const im = new Image();
+        im.onload = () => resolve(im);
+        im.onerror = () => reject(new Error('图片解码失败'));
+        im.src = url;
+      });
+      const nw = img.naturalWidth || img.width;
+      const nh = img.naturalHeight || img.height;
+      if (!nw || !nh) throw new Error('图片尺寸无效');
+      const maxW = 420;
+      const maxH = 630;
+      const scale = Math.min(1, maxW / nw, maxH / nh);
+      const cw = Math.max(1, Math.round(nw * scale));
+      const ch = Math.max(1, Math.round(nh * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = cw;
+      canvas.height = ch;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#f6f3ea';
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.drawImage(img, 0, 0, cw, ch);
+      let data = canvas.toDataURL('image/jpeg', 0.84);
+      if (data.length > 700000) data = canvas.toDataURL('image/jpeg', 0.68);
+      return data;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  // 没有封面图时：用第一页正文生成一页书页样式的封面（而不是绿框占位）
+  function fallbackPageCover(title, text) {
+    const esc = (s) => String(s || '').replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;',
+    }[c]));
+    const W = 360;
+    const H = 540;
+    const clean = String(text || '').replace(/\s+/g, ' ').trim();
+    const lines = [];
+    if (clean) {
+      for (let i = 0; i < clean.length && lines.length < 17; i += 25) lines.push(clean.slice(i, i + 25));
+    }
+    const titleLines = [];
+    const t = String(title || '未命名').trim();
+    for (let i = 0; i < t.length && titleLines.length < 2; i += 12) titleLines.push(t.slice(i, i + 12));
+    const titleSvg = titleLines.map((ln, i) => `<text x="30" y="${60 + i * 25}" font-family="Georgia, 'Songti SC', serif" font-size="18" font-weight="700" fill="#24332f">${esc(ln)}</text>`).join('');
+    const bodySvg = lines.map((ln, i) => `<text x="30" y="${142 + i * 21}" font-family="Georgia, 'Songti SC', serif" font-size="11.5" fill="#3c4a46">${esc(ln)}</text>`).join('');
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`
+      + `<rect width="${W}" height="${H}" fill="#f7f3e8"/>`
+      + `<rect x="0" y="0" width="10" height="${H}" fill="#2f6d5e" opacity=".86"/>`
+      + `<rect x="22" y="22" width="${W - 44}" height="${H - 44}" fill="none" stroke="#ded7c5" stroke-width="1"/>`
+      + titleSvg
+      + `<line x1="30" y1="106" x2="${W - 30}" y2="106" stroke="#c9c0aa" stroke-width="1"/>`
+      + (bodySvg || `<text x="30" y="152" font-family="Georgia, serif" font-size="12" fill="#7a8583">（第一页暂无可用文字）</text>`)
+      + `</svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  }
+
+  function zipPathJoin(dir, href) {
+    let h = String(href || '').split('#')[0].split('?')[0];
+    try { h = decodeURIComponent(h); } catch (_) { /* ignore */ }
+    const parts = `${dir ? `${dir}/` : ''}${h}`.split('/');
+    const out = [];
+    parts.forEach((p) => {
+      if (!p || p === '.') return;
+      if (p === '..') out.pop();
+      else out.push(p);
+    });
+    return out.join('/');
+  }
+
+  function zipFindFile(zip, path) {
+    const want = String(path || '').replace(/^\/+/, '');
+    const files = zip?.files || {};
+    if (files[want] && !files[want].dir) return files[want];
+    const lower = want.toLowerCase();
+    const hit = Object.keys(files).find((k) => !files[k].dir && k.toLowerCase() === lower);
+    return hit ? files[hit] : null;
+  }
+
+  // 从 EPUB 中提取真实封面图片；没有封面图时取第一页（优先页内图片，其次第一页文字），最后兜底书页封面
+  async function extractEpubCover(buffer, fallbackTitle) {
+    if (!window.JSZip) return fallbackPageCover(fallbackTitle, '');
+    const zip = await window.JSZip.loadAsync(buffer);
+    let opfPath = '';
+    const containerFile = zipFindFile(zip, 'META-INF/container.xml');
+    if (containerFile) {
+      try {
+        const xml = new DOMParser().parseFromString(await containerFile.async('string'), 'application/xml');
+        const rf = xml.getElementsByTagNameNS('*', 'rootfile')[0] || xml.getElementsByTagName('rootfile')[0];
+        opfPath = rf?.getAttribute('full-path') || '';
+      } catch (_) { /* ignore */ }
+    }
+    if (!opfPath) {
+      opfPath = Object.keys(zip.files).find((k) => /\.opf$/i.test(k)) || '';
+    }
+    const opfDir = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/')) : '';
+    let titleFromOpf = '';
+    let spineHrefs = [];
+    const candidates = [];
+
+    if (opfPath) {
+      const opfFile = zipFindFile(zip, opfPath);
+      if (opfFile) {
+        try {
+          const xml = new DOMParser().parseFromString(await opfFile.async('string'), 'application/xml');
+          const items = Array.from(xml.getElementsByTagNameNS('*', 'item'));
+          const manifest = new Map();
+          items.forEach((it) => {
+            const id = it.getAttribute('id');
+            const href = it.getAttribute('href');
+            if (!id || !href) return;
+            manifest.set(id, { href, type: it.getAttribute('media-type') || '', props: it.getAttribute('properties') || '' });
+          });
+          const spineItems = Array.from(xml.getElementsByTagNameNS('*', 'itemref'));
+          spineHrefs = spineItems.map((it) => manifest.get(it.getAttribute('idref'))?.href).filter(Boolean);
+          const titleEl = xml.getElementsByTagNameNS('*', 'title')[0] || xml.getElementsByTagName('dc:title')[0];
+          titleFromOpf = titleEl?.textContent?.trim() || '';
+          // EPUB3：properties="cover-image"
+          items.forEach((it) => {
+            if ((it.getAttribute('properties') || '').split(/\s+/).includes('cover-image')) candidates.push(it.getAttribute('href'));
+          });
+          // EPUB2：<meta name="cover" content="封面 item id">
+          Array.from(xml.getElementsByTagNameNS('*', 'meta')).forEach((m) => {
+            if (String(m.getAttribute('name') || '').toLowerCase() === 'cover') {
+              const item = manifest.get(m.getAttribute('content'));
+              if (item) candidates.push(item.href);
+            }
+          });
+          // guide <reference type="cover">
+          Array.from(xml.getElementsByTagNameNS('*', 'reference')).forEach((r) => {
+            if (String(r.getAttribute('type') || '').toLowerCase() === 'cover') candidates.push(r.getAttribute('href'));
+          });
+          // 常见命名兜底：id 或文件名包含 cover 的图片
+          items.forEach((it) => {
+            const href = it.getAttribute('href') || '';
+            const type = it.getAttribute('media-type') || '';
+            if ((type.startsWith('image/') || /\.(jpe?g|png|webp|gif|bmp|svg)$/i.test(href))
+              && (/cover/i.test(it.getAttribute('id') || '') || /cover/i.test(href))) {
+              candidates.push(href);
+            }
+          });
+        } catch (err) {
+          console.warn('解析 OPF 失败', err);
+        }
+      }
+    }
+
+    const tryImageFile = async (file, path) => {
+      if (!file) return '';
+      try {
+        if (/\.svg$/i.test(path)) {
+          const txt = await file.async('string');
+          if (txt && txt.length < 400000) return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(txt)}`;
+          return '';
+        }
+        const blob = new Blob([await file.async('uint8array')], { type: mimeOfZipPath(path) });
+        return await blobToCoverDataUrl(blob);
+      } catch (_) {
+        return '';
+      }
+    };
+
+    // 1) 依次尝试封面候选
+    const seen = new Set();
+    for (const cand of candidates) {
+      const path = zipPathJoin(opfDir, cand);
+      if (!path || seen.has(path)) continue;
+      seen.add(path);
+      const file = zipFindFile(zip, path);
+      if (!file) continue;
+      if (/\.(x?html?|htm)$/i.test(path)) {
+        // guide 指向 XHTML：尝试取其中第一张图，否则继续
+        try {
+          const html = await file.async('string');
+          const src = (html.match(/<(?:img|image)[^>]+(?:src|xlink:href)=["']([^"']+)["']/i) || [])[1];
+          if (src) {
+            const imgPath = zipPathJoin(path.slice(0, path.lastIndexOf('/')), src);
+            const data = await tryImageFile(zipFindFile(zip, imgPath), imgPath);
+            if (data) return data;
+          }
+        } catch (_) { /* ignore */ }
+        continue;
+      }
+      const data = await tryImageFile(file, path);
+      if (data) return data;
+    }
+
+    // 2) 没有封面：取第一页（优先页内第一张图，否则用第一页文字生成书页封面）
+    let firstPageText = '';
+    for (const href of spineHrefs.slice(0, 2)) {
+      const path = zipPathJoin(opfDir, href);
+      const file = zipFindFile(zip, path);
+      if (!file) continue;
+      let html = '';
+      try { html = await file.async('string'); } catch (_) { continue; }
+      const src = (html.match(/<(?:img|image)[^>]+(?:src|xlink:href)=["']([^"']+)["']/i) || [])[1];
+      if (src) {
+        const imgPath = zipPathJoin(path.slice(0, path.lastIndexOf('/')), src);
+        const data = await tryImageFile(zipFindFile(zip, imgPath), imgPath);
+        if (data) return data;
+      }
+      try {
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        doc.querySelectorAll('script, style, rt, rp').forEach((n) => n.remove());
+        const txt = String(doc.body?.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt) { firstPageText = txt.slice(0, 520); break; }
+      } catch (_) { /* ignore */ }
+    }
+    return fallbackPageCover(titleFromOpf || fallbackTitle || '未命名', firstPageText);
+  }
+
+  async function persistBookCover(book, cover) {
+    if (!book || !cover) return;
+    book.cover = cover;
+    renderShelf();
+    try {
+      await api(`/api/books/${book.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cover }),
+      });
+    } catch (err) {
+      console.warn('封面保存失败', err);
+    }
+  }
+
+  async function extractCoverForBook(book, buffer) {
+    if (!book || book.cover) return;
+    try {
+      const cover = await extractEpubCover(buffer, book.name);
+      if (cover) await persistBookCover(book, cover);
+    } catch (err) {
+      console.warn(`提取《${book.name}》封面失败`, err);
+      const fallback = fallbackPageCover(book.name, '');
+      if (fallback) await persistBookCover(book, fallback);
+    }
+  }
+
+  // 给之前导入、还没有保存封面的书补齐封面（后台逐个处理，避免同时占用过多内存）
+  async function ensureBookCovers() {
+    if (coverBackfillRunning) return;
+    const pending = (state.books || []).filter((b) => b && !b.cover);
+    if (!pending.length) return;
+    coverBackfillRunning = true;
+    try {
+      for (const book of pending) {
+        if (book.cover || !state.books.includes(book)) continue;
+        try {
+          const res = await fetch(`/api/books/${book.id}/file`);
+          if (res.ok) await extractCoverForBook(book, await res.arrayBuffer());
+        } catch (err) {
+          console.warn(`读取《${book.name}》生成封面失败`, err);
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    } finally {
+      coverBackfillRunning = false;
+    }
+  }
+
   // ---------------------------------------------------------------- books / navigation
   function openShelf() {
     state.shelfOpen = true;
@@ -3151,12 +3774,27 @@
     $('#shelf-page').hidden = false;
     $('#shelf-close').textContent = state.currentBookId ? '继续阅读' : '返回阅读';
     renderShelf();
+    syncShelfSidebarSpace();
+    ensureBookCovers();
   }
 
   function closeShelf() {
     state.shelfOpen = false;
     document.body.classList.remove('shelf-open');
     $('#shelf-page').hidden = true;
+    const page = $('#shelf-page');
+    if (page) page.style.right = '';
+  }
+
+  // 书架打开时右侧栏保留可见可用（生词本 / 查词 / 设置等），书架区域自动让出右侧栏宽度
+  function syncShelfSidebarSpace() {
+    const page = $('#shelf-page');
+    if (!page) return;
+    if (!state.shelfOpen) { page.style.right = ''; return; }
+    const panel = $('#right-panel');
+    const hidden = state.settings.rightCollapsed || !panel || getComputedStyle(panel).display === 'none';
+    const w = hidden ? 0 : Math.ceil(panel.getBoundingClientRect().width || 0);
+    page.style.right = w ? `${w}px` : '0px';
   }
 
   function renderShelf() {
@@ -3170,6 +3808,10 @@
       ? `${list.length} / ${state.books.length} 本`
       : `${state.books.length} 本`;
     grid.innerHTML = '';
+    const listView = state.settings.shelfView === 'list';
+    grid.classList.toggle('list-view', listView);
+    const viewBtn = $('#shelf-view-toggle');
+    if (viewBtn) viewBtn.textContent = listView ? '▦ 封面' : '☰ 列表';
 
     const noBooks = state.books.length === 0;
     const noMatch = !!keyword && !list.length && !noBooks;
@@ -3186,11 +3828,36 @@
       const card = el('div', `shelf-card${active ? ' active' : ''}`);
       card.title = `打开《${b.name || '未命名'}》`;
 
-      const cover = el('div', 'shelf-cover');
-      cover.appendChild(el('span', 'shelf-cover-letter', (b.name || 'E').trim().slice(0, 1).toUpperCase() || 'E'));
-      cover.appendChild(el('span', 'shelf-cover-title', b.name || '未命名'));
+      const cover = el('div', `shelf-cover${b.cover ? ' has-img' : ' pending'}`);
+      if (b.cover) {
+        const img = el('img', 'shelf-cover-img');
+        img.src = b.cover;
+        img.alt = `《${b.name || '未命名'}》封面`;
+        img.loading = 'lazy';
+        img.draggable = false;
+        cover.appendChild(img);
+      } else {
+        // 尚未提取封面时的临时占位（后台会很快替换为真实封面 / 第一页）
+        cover.appendChild(el('span', 'shelf-cover-letter', (b.name || 'E').trim().slice(0, 1).toUpperCase() || 'E'));
+        cover.appendChild(el('span', 'shelf-cover-title', b.name || '未命名'));
+      }
       if (active) cover.appendChild(el('span', 'shelf-card-badge', '在读'));
       card.appendChild(cover);
+
+      const body = el('div', 'shelf-card-body');
+      body.appendChild(el('div', 'shelf-card-name', b.name || '未命名'));
+      const progress = Math.max(0, Math.min(100, Number(b.progress) || 0));
+      body.appendChild(el(
+        'div',
+        'shelf-card-meta',
+        `${Math.round((b.size || 0) / 1024)} KB · ${progress ? `已读 ${progress}%` : '未开始'}`
+      ));
+      const bar = el('div', 'shelf-progress');
+      const fill = el('i');
+      fill.style.width = `${progress}%`;
+      bar.appendChild(fill);
+      body.appendChild(bar);
+      card.appendChild(body);
 
       const del = el('button', 'shelf-card-del', '×');
       del.type = 'button';
@@ -3212,7 +3879,10 @@
           renderParaTransPane();
           renderBookmarks();
           state.toc = [];
+          lastLocation = null;
           $('#viewer').innerHTML = '';
+          document.body.classList.remove('book-open');
+          renderBookNav();
           $('#empty-state').hidden = false;
           $('#toc-book-name').textContent = '未打开书籍';
           $('#chapter-label').textContent = '尚未打开书籍';
@@ -3224,19 +3894,6 @@
         saveState();
       };
       card.appendChild(del);
-
-      card.appendChild(el('div', 'shelf-card-name', b.name || '未命名'));
-      const progress = Math.max(0, Math.min(100, Number(b.progress) || 0));
-      card.appendChild(el(
-        'div',
-        'shelf-card-meta',
-        `${Math.round((b.size || 0) / 1024)} KB · ${progress ? `已读 ${progress}%` : '未开始'}`
-      ));
-      const bar = el('div', 'shelf-progress');
-      const fill = el('i');
-      fill.style.width = `${progress}%`;
-      bar.appendChild(fill);
-      card.appendChild(bar);
 
       card.onclick = () => openBook(b.id);
       grid.appendChild(card);
@@ -3543,6 +4200,7 @@
     const pct = computeProgress(located);
     lastLocation = located || lastLocation;
     $('#status-progress').textContent = `阅读进度 ${pct}%`;
+    updateBookNav(located || lastLocation);
     if (!located) return;
     state.currentCfi = located.start?.cfi || '';
     const href = located.start?.href || state.book?.spine?.get?.(located.start?.index)?.href || '';
@@ -3610,6 +4268,318 @@
     relocateTimer = setTimeout(() => updateLocation(), 140);
   }
 
+  // ---------------------------------------------------------------- 底部章节导航（全书章节位置条 + 上一章/下一章）
+  function spineHrefAt(idx) {
+    try { return state.book?.spine?.get?.(Number(idx))?.href || ''; } catch (_) { return ''; }
+  }
+
+  function spineLabelAt(idx) {
+    const href = spineHrefAt(idx);
+    if (!href) return '';
+    try {
+      const item = findTocItem(href);
+      if (item?.label) return item.label;
+      const norm = normalizeTocHref(href);
+      const base = tocBaseHref(href);
+      const hit = (state.tocFlat || []).find((t) => {
+        if (!t?.href) return false;
+        return normalizeTocHref(t.href) === norm || (base && tocBaseHref(t.href) === base);
+      });
+      return hit?.label || '';
+    } catch (_) { return ''; }
+  }
+
+  function chapterProgressInfo(loc) {
+    const total = Number(state.book?.spine?.length) || 0;
+    if (!total) return { index: 0, frac: 0, total: 0, pct: 0 };
+    let index = Number(loc?.start?.index);
+    if (!Number.isFinite(index) || index < 0) {
+      const view = findViewOfDoc(getDoc());
+      index = Number(view?.section?.index);
+    }
+    if (!Number.isFinite(index) || index < 0) index = 0;
+    index = Math.max(0, Math.min(total - 1, Math.round(index)));
+    let frac = 0;
+    const container = getContainer();
+    if (container) {
+      if (isPaginated()) {
+        const views = state.rendition?.manager?.views?.all?.() || [];
+        const view = views.find((v) => v?.section?.index === index);
+        if (view) {
+          try {
+            const vr = view.position();
+            const cr = container.getBoundingClientRect();
+            const vw = vr.width || view.width?.() || 1;
+            const offsetLeft = vr.left - cr.left + (container.scrollLeft || 0);
+            const rel = ((container.scrollLeft || 0) + (container.clientWidth || 0) / 2 - offsetLeft) / vw;
+            frac = Math.max(0, Math.min(1, rel));
+          } catch (_) { /* ignore */ }
+        }
+      } else {
+        const max = Math.max(0, (container.scrollHeight || 0) - (container.clientHeight || 0));
+        frac = max > 0 ? Math.max(0, Math.min(1, (container.scrollTop || 0) / max)) : 0;
+      }
+    }
+    const pct = Math.max(0, Math.min(100, Math.round(((index + frac) / total) * 100)));
+    return { index, frac, total, pct };
+  }
+
+  function updateBookNav(loc) {
+    const nav = $('#book-nav');
+    if (!nav || nav.hidden) return;
+    const total = Number(state.book?.spine?.length) || 0;
+    if (!total) return;
+    const info = chapterProgressInfo(loc || lastLocation);
+    const fracAll = Math.max(0, Math.min(1, (info.index + info.frac) / total));
+    const pctAll = Math.round(fracAll * 100);
+    const href = spineHrefAt(info.index) || state.currentHref || '';
+    let title = '';
+    const item = href ? findTocItem(href) : null;
+    if (item?.label) title = String(item.label).trim();
+    if (!title) {
+      const raw = String($('#chapter-label')?.textContent || '').trim();
+      if (raw && raw !== '尚未打开书籍') title = raw;
+    }
+    const chapterEl = $('#bn-chapter');
+    if (chapterEl) chapterEl.textContent = `第 ${info.index + 1} / ${total} 章`;
+    const titleEl = $('#bn-title');
+    if (titleEl) {
+      titleEl.textContent = title;
+      titleEl.title = title;
+    }
+    const pctEl = $('#bn-pct');
+    if (pctEl) pctEl.textContent = `全书 ${pctAll}% · 本章 ${Math.round(info.frac * 100)}%`;
+    const prev = $('#bn-prev');
+    if (prev) prev.disabled = info.index <= 0;
+    const next = $('#bn-next');
+    if (next) next.disabled = info.index >= total - 1;
+    const segs = $('#bn-segs');
+    if (segs) {
+      if (navLastIdx >= 0 && navLastIdx !== info.index) segs.children[navLastIdx]?.classList.remove('on');
+      if (segs.children[info.index]) segs.children[info.index].classList.add('on');
+      navLastIdx = info.index;
+    }
+    const track = $('#bn-track');
+    if (track) {
+      track.setAttribute('aria-valuenow', String(info.index + 1));
+      track.setAttribute('aria-valuetext', `第 ${info.index + 1} / ${total} 章${title ? ` ${title}` : ''}，全书 ${pctAll}%`);
+    }
+    if (!navDrag) {
+      const thumb = $('#bn-thumb');
+      if (thumb) thumb.style.left = `${(fracAll * 100).toFixed(2)}%`;
+      const fill = $('#bn-fill');
+      if (fill) fill.style.width = `${(fracAll * 100).toFixed(2)}%`;
+    }
+  }
+
+  // 重新建立当前书的章节分段条（按书脊章节等分）
+  function renderBookNav() {
+    const nav = $('#book-nav');
+    if (!nav) return;
+    const total = Number(state.book?.spine?.length) || 0;
+    const show = !!state.currentBookId && !!state.book && total > 0;
+    nav.hidden = !show;
+    document.body.classList.toggle('book-open', show);
+    if (!show) {
+      navBuiltFor = '';
+      navLastIdx = -1;
+      return;
+    }
+    const sig = `${state.currentBookId}:${total}`;
+    const segs = $('#bn-segs');
+    if (segs && (navBuiltFor !== sig || segs.children.length !== total)) {
+      segs.innerHTML = '';
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < total; i += 1) {
+        const seg = document.createElement('span');
+        seg.className = 'bn-seg';
+        seg.dataset.idx = String(i);
+        frag.appendChild(seg);
+      }
+      segs.appendChild(frag);
+      navBuiltFor = sig;
+      navLastIdx = -1;
+    }
+    const track = $('#bn-track');
+    if (track) {
+      track.setAttribute('aria-valuemin', '1');
+      track.setAttribute('aria-valuemax', String(total));
+    }
+    updateBookNav();
+  }
+
+  // 跳转到指定章节（0 起始的书脊索引）。edge='bottom' 用于向上跨章时停在上一章末尾
+  async function goToChapter(idx, opts = {}) {
+    const spine = state.book?.spine;
+    const total = Number(spine?.length) || 0;
+    if (!state.rendition || !spine || !total || chapterNavPending) return;
+    const target = Math.max(0, Math.min(total - 1, Math.round(Number(idx) || 0)));
+    const href = spineHrefAt(target);
+    if (!href) return;
+    chapterNavPending = true;
+    hideSelectionToolbar();
+    const panel = $('#translation-panel');
+    if (panel) panel.hidden = true;
+    try {
+      await state.rendition.display(href);
+      if (opts.edge === 'bottom') {
+        await new Promise((r) => setTimeout(r, 80));
+        const c = getContainer();
+        if (c) c.scrollTop = Math.max(0, c.scrollHeight - c.clientHeight);
+      } else {
+        const c = getContainer();
+        if (c) c.scrollTop = 0;
+      }
+    } catch (_) { /* ignore */ }
+    chapterNavPending = false;
+    scheduleLocationUpdate();
+    updateBookNav();
+    scheduleParaLayout();
+    setTimeout(() => { scheduleLocationUpdate(); updateBookNav(); }, 280);
+    setTimeout(() => { scheduleLocationUpdate(); updateBookNav(); }, 720);
+  }
+
+  function stepChapter(dir) {
+    const total = Number(state.book?.spine?.length) || 0;
+    if (!total) return;
+    const cur = chapterProgressInfo(lastLocation).index;
+    const target = Math.max(0, Math.min(total - 1, cur + dir));
+    if (target === cur) return;
+    goToChapter(target);
+  }
+
+  // 滚到当前章节首/尾后继续滚动：累积一定距离后切换到相邻章节，带冷却避免惯性连翻
+  function maybeTurnChapterByWheel(deltaY) {
+    if (!state.book || isPaginated()) return;
+    const total = Number(state.book?.spine?.length) || 0;
+    if (!total) return;
+    const now = Date.now();
+    if (chapterNavPending || now < chapterNavLockUntil) return;
+    const c = getContainer();
+    if (!c) return;
+    const max = Math.max(0, c.scrollHeight - c.clientHeight);
+    const dir = deltaY > 0 ? 1 : -1;
+    const atBottom = c.scrollTop >= max - 1;
+    const atTop = c.scrollTop <= 0;
+    if ((dir > 0 && !atBottom) || (dir < 0 && !atTop)) {
+      chapterBoundaryAcc = 0;
+      return;
+    }
+    const cur = chapterProgressInfo(lastLocation).index;
+    const target = cur + dir;
+    if (target < 0 || target >= total) {
+      chapterBoundaryAcc = 0;
+      return;
+    }
+    chapterBoundaryAcc += deltaY;
+    clearTimeout(chapterBoundaryTimer);
+    chapterBoundaryTimer = setTimeout(() => { chapterBoundaryAcc = 0; }, 220);
+    if (Math.abs(chapterBoundaryAcc) < 60) return;
+    chapterBoundaryAcc = 0;
+    clearTimeout(chapterBoundaryTimer);
+    chapterNavLockUntil = now + 700;
+    goToChapter(target, { edge: dir < 0 ? 'bottom' : 'top' });
+  }
+
+  function bindBookNav() {
+    const nav = $('#book-nav');
+    if (!nav || nav.dataset.bound) return;
+    nav.dataset.bound = '1';
+    const prevBtn = $('#bn-prev');
+    const nextBtn = $('#bn-next');
+    if (prevBtn) prevBtn.onclick = () => stepChapter(-1);
+    if (nextBtn) nextBtn.onclick = () => stepChapter(1);
+    const track = $('#bn-track');
+    const tip = $('#bn-tip');
+    if (!track) return;
+    const fracFromEvent = (e) => {
+      const r = track.getBoundingClientRect();
+      if (!r.width) return 0;
+      return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+    };
+    const idxFromFraction = (f) => {
+      const total = Number(state.book?.spine?.length) || 0;
+      if (!total) return -1;
+      return Math.min(total - 1, Math.max(0, Math.floor(f * total)));
+    };
+    const showTip = (e) => {
+      const f = fracFromEvent(e);
+      const idx = idxFromFraction(f);
+      const total = Number(state.book?.spine?.length) || 0;
+      if (idx < 0 || !tip) return idx;
+      const label = spineLabelAt(idx);
+      tip.textContent = label ? `第 ${idx + 1} / ${total} 章 · ${label}` : `第 ${idx + 1} / ${total} 章`;
+      tip.style.left = `${(f * 100).toFixed(2)}%`;
+      tip.hidden = false;
+      return idx;
+    };
+    const previewThumb = (f) => {
+      const thumb = $('#bn-thumb');
+      if (thumb) thumb.style.left = `${(f * 100).toFixed(2)}%`;
+      const fill = $('#bn-fill');
+      if (fill) fill.style.width = `${(f * 100).toFixed(2)}%`;
+    };
+    track.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !state.book) return;
+      const r = track.getBoundingClientRect();
+      if (!r.width) return;
+      e.preventDefault();
+      try { track.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+      const f = fracFromEvent(e);
+      navDrag = { pointerId: e.pointerId, fraction: f, idx: showTip(e) };
+      previewThumb(f);
+      track.classList.add('dragging');
+    });
+    track.addEventListener('pointermove', (e) => {
+      if (!navDrag) { showTip(e); return; }
+      if (navDrag.pointerId !== e.pointerId) return;
+      const f = fracFromEvent(e);
+      navDrag.fraction = f;
+      navDrag.idx = showTip(e);
+      previewThumb(f);
+    });
+    const endDrag = (e) => {
+      if (!navDrag) return;
+      const d = navDrag;
+      navDrag = null;
+      track.classList.remove('dragging');
+      if (tip) tip.hidden = true;
+      try { track.releasePointerCapture?.(d.pointerId); } catch (_) { /* ignore */ }
+      if (!e || e.type === 'pointercancel') { updateBookNav(); return; }
+      const total = Number(state.book?.spine?.length) || 0;
+      if (!total) return;
+      const f = fracFromEvent(e);
+      const idx = idxFromFraction(f);
+      const info = chapterProgressInfo(lastLocation);
+      if (idx === info.index) {
+        // 在当前章分段内点击/拖动：滚动模式按比例滚到本章对应位置
+        if (!isPaginated()) {
+          const c = getContainer();
+          if (c) {
+            const max = Math.max(0, c.scrollHeight - c.clientHeight);
+            const local = Math.max(0, Math.min(1, f * total - idx));
+            c.scrollTop = local * max;
+            scheduleLocationUpdate();
+            updateBookNav();
+            return;
+          }
+        }
+        updateBookNav();
+        return;
+      }
+      goToChapter(idx);
+    };
+    track.addEventListener('pointerup', endDrag);
+    track.addEventListener('pointercancel', endDrag);
+    track.addEventListener('pointerleave', () => { if (!navDrag && tip) tip.hidden = true; });
+    track.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft') { e.preventDefault(); e.stopPropagation(); stepChapter(-1); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); stepChapter(1); }
+      else if (e.key === 'Home') { e.preventDefault(); e.stopPropagation(); goToChapter(0); }
+      else if (e.key === 'End') { e.preventDefault(); e.stopPropagation(); goToChapter((Number(state.book?.spine?.length) || 1) - 1); }
+    });
+  }
+
   function pageStep() {
     const c = getContainer();
     return Math.max(240, Math.round((c?.clientHeight || 600) * 0.86));
@@ -3624,18 +4594,18 @@
     c.scrollTop = next;
   }
 
-  // 已滚到当前已加载内容的边缘：触发连续管理器加载下一段，并继续翻一屏
+  // 章节滚动到边界后继续翻页：切换到相邻章节
   function nudgeBoundary(dir) {
-    clearTimeout(boundaryTimer);
-    boundaryTimer = setTimeout(() => {
-      try { state.rendition?.manager?.check?.(); } catch (_) { /* ignore */ }
-      setTimeout(() => {
-        const c = getContainer();
-        if (!c) return;
-        scrollContainerBy(dir * pageStep());
-        scheduleLocationUpdate();
-      }, 160);
-    }, 35);
+    if (!state.book || isPaginated()) return;
+    const total = Number(state.book?.spine?.length) || 0;
+    if (!total) return;
+    const now = Date.now();
+    if (chapterNavPending || now < chapterNavLockUntil) return;
+    const cur = chapterProgressInfo(lastLocation).index;
+    const target = cur + dir;
+    if (target < 0 || target >= total) return;
+    chapterNavLockUntil = now + 700;
+    goToChapter(target, { edge: dir < 0 ? 'bottom' : 'top' });
   }
 
   function isPaginated() {
@@ -3701,14 +4671,28 @@
     }
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      if (isPaginated()) turnPage(1);
-      else scrollContainerBy(pageStep() * 0.35);
+      if (isPaginated()) {
+        turnPage(1);
+      } else {
+        const c = getContainer();
+        const before = c?.scrollTop ?? 0;
+        scrollContainerBy(pageStep() * 0.35);
+        if (!c || c.scrollTop === before) nudgeBoundary(1);
+        scheduleLocationUpdate();
+      }
       return true;
     }
     if (e.key === 'ArrowUp') {
       e.preventDefault();
-      if (isPaginated()) turnPage(-1);
-      else scrollContainerBy(-pageStep() * 0.35);
+      if (isPaginated()) {
+        turnPage(-1);
+      } else {
+        const c = getContainer();
+        const before = c?.scrollTop ?? 0;
+        scrollContainerBy(-pageStep() * 0.35);
+        if (!c || c.scrollTop === before) nudgeBoundary(-1);
+        scheduleLocationUpdate();
+      }
       return true;
     }
     return false;
@@ -3738,20 +4722,23 @@
     const container = getContainer();
     if (!container) return;
     const maxY = (container.scrollHeight || 0) - (container.clientHeight || 0);
-    if (maxY <= 4) return;
     const unit = ev.deltaMode === 1 ? 24 : (ev.deltaMode === 2 ? container.clientHeight : 1);
     // 纵向滚动优先；纯横向手势也映射为上下滚动
     const deltaY = (Math.abs(ev.deltaY) >= Math.abs(ev.deltaX) ? ev.deltaY : ev.deltaX) * unit;
     if (!deltaY) return;
     ev.preventDefault();
+    if (maxY <= 4) {
+      // 本章内容不足一屏：滚动直接尝试切换上一章/下一章
+      maybeTurnChapterByWheel(deltaY);
+      return;
+    }
     const before = container.scrollTop;
     container.scrollTop = Math.max(0, Math.min(maxY, before + deltaY));
-    if (deltaY > 0 && container.scrollTop === before && before >= maxY - 1) {
-      // 已到当前已加载内容的底部：触发加载下一章
-      clearTimeout(boundaryLoadTimer);
-      boundaryLoadTimer = setTimeout(() => {
-        try { state.rendition?.manager?.check?.(); } catch (_) { /* ignore */ }
-      }, 60);
+    if (container.scrollTop === before) {
+      // 已到本章首/尾：继续滚动则切换章节
+      maybeTurnChapterByWheel(deltaY);
+    } else {
+      chapterBoundaryAcc = 0;
     }
     scheduleLocationUpdate();
   }
@@ -3783,11 +4770,12 @@
     const max = Math.max(0, c.scrollHeight - c.clientHeight);
     const before = c.scrollTop;
     c.scrollTop = Math.max(0, Math.min(max, before + delta));
-    if (delta > 0 && c.scrollTop === before && before >= max - 1) {
-      clearTimeout(boundaryLoadTimer);
-      boundaryLoadTimer = setTimeout(() => {
-        try { state.rendition?.manager?.check?.(); } catch (_) { /* ignore */ }
-      }, 60);
+    if (max <= 4) {
+      maybeTurnChapterByWheel(delta);
+    } else if (c.scrollTop === before) {
+      maybeTurnChapterByWheel(delta);
+    } else {
+      chapterBoundaryAcc = 0;
     }
     scheduleLocationUpdate();
     scheduleParaLayout();
@@ -3876,11 +4864,15 @@
       state.currentHref = '';
       state.currentChapterKey = '';
       state.transOpenChapters.clear();
+      state.transSelected.clear();
+      closeTransEditModal();
       loadParaEntries(id);
       renderParaTransPane();
       closeBookmarkEditor();
       renderBookmarks();
       const twoPage = !!state.settings.twoPage;
+      // 先切换布局类，确保 #viewer 底部的章节导航条高度在创建 rendition 前生效
+      document.body.classList.add('book-open');
       applyReaderLayout();
       const rendition = book.renderTo('viewer', twoPage ? {
         width: '100%',
@@ -3897,8 +4889,9 @@
         width: '100%',
         height: '100%',
         spread: 'none',
-        // 纵向连续滚动：滚轮/触控板自然滚动，章节按顺序向下排列，翻页稳定
-        manager: 'continuous',
+        // 单页纵向滚动：每次只显示一个章节，滚动条只覆盖当前章节；
+        // 到章节首尾继续滚动或使用底部章节条跨章
+        manager: 'default',
         flow: 'scrolled',
         axis: 'vertical',
         allowScriptedContent: false,
@@ -3928,6 +4921,7 @@
 
       state.toc = (book.navigation && book.navigation.toc) || [];
       renderToc();
+      renderBookNav();
       renderShelf();
       $('#toc-book-name').textContent = bookMeta.name || '未命名';
       $('#empty-state').hidden = true;
@@ -3972,6 +4966,7 @@
         if (!res.ok) throw new Error(data.error || '导入失败');
         state.books.unshift(data.book);
         renderShelf();
+        extractCoverForBook(data.book, buffer);
         await openBook(data.book.id);
         toast(`《${data.book.name}》已导入书架`);
       } catch (err) {
@@ -4000,8 +4995,24 @@
     $('#shelf-import').onclick = () => $('#file-input').click();
     $('#shelf-empty-import').onclick = () => $('#file-input').click();
     $('#shelf-filter').oninput = renderShelf;
+    const shelfViewBtn = $('#shelf-view-toggle');
+    if (shelfViewBtn) {
+      shelfViewBtn.onclick = () => {
+        state.settings.shelfView = state.settings.shelfView === 'list' ? 'grid' : 'list';
+        saveState();
+        renderShelf();
+      };
+    }
     $('#btn-prev').onclick = () => turnPage(-1);
     $('#btn-next').onclick = () => turnPage(1);
+    bindBookNav();
+    // 滚轮可能落在正文 iframe 之外的滚动容器空白处（短章节尤其常见），
+    // 这里补上统一处理，避免章末继续滚动时无法触发跨章
+    const viewerEl = $('#viewer');
+    if (viewerEl && !viewerEl.dataset.wheelBound) {
+      viewerEl.dataset.wheelBound = '1';
+      viewerEl.addEventListener('wheel', handleDocWheel, { passive: false });
+    }
 
     // 左右侧栏折叠 / 展开
     $('#btn-collapse-left').onclick = () => setPanelCollapsed('left', true);
@@ -4037,6 +5048,36 @@
         renderTransCards();
         scheduleParaLayout();
       };
+    }
+    const tcCheckAll = $('#tc-check-all');
+    if (tcCheckAll) {
+      tcCheckAll.onchange = (e) => {
+        const entries = state.paraEntries || [];
+        if (e.target.checked) entries.forEach((en) => state.transSelected.add(en.key));
+        else state.transSelected.clear();
+        renderTransCards();
+      };
+    }
+    const tcDelSelected = $('#tc-del-selected');
+    if (tcDelSelected) tcDelSelected.onclick = deleteSelectedTransEntries;
+    const tcDelAll = $('#tc-del-all');
+    if (tcDelAll) tcDelAll.onclick = deleteAllTransEntries;
+
+    // 手动编辑译文弹窗
+    const teClose = $('#trans-edit-close');
+    if (teClose) teClose.onclick = closeTransEditModal;
+    const teCancel = $('#trans-edit-cancel');
+    if (teCancel) teCancel.onclick = closeTransEditModal;
+    const teSave = $('#trans-edit-save');
+    if (teSave) teSave.onclick = saveTransEditDraft;
+    const teModal = $('#trans-edit-modal');
+    if (teModal) teModal.addEventListener('click', (e) => { if (e.target === teModal) closeTransEditModal(); });
+    const teText = $('#trans-edit-text');
+    if (teText) {
+      teText.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeTransEditModal(); }
+        else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveTransEditDraft(); }
+      });
     }
     $('#btn-settings').onclick = () => {
       if (state.settings.rightCollapsed) setPanelCollapsed('right', false);
@@ -4170,6 +5211,10 @@
 
     document.addEventListener('keydown', (e) => {
       if (e.target?.matches?.('input, textarea, select')) return;
+      if (!$('#trans-edit-modal')?.hidden) {
+        if (e.key === 'Escape') { e.preventDefault(); closeTransEditModal(); }
+        return;
+      }
       if (state.shelfOpen) {
         if (e.key === 'Escape') closeShelf();
         return;
@@ -4191,7 +5236,10 @@
 
     window.addEventListener('resize', () => {
       applyRightWidth();
+      syncShelfSidebarSpace();
       scheduleParaLayout();
+      scheduleLocationUpdate();
+      updateBookNav();
     });
     window.addEventListener('online', () => $('#online-dot').className = 'online-dot on');
     window.addEventListener('offline', () => $('#online-dot').className = 'online-dot off');
@@ -4429,6 +5477,7 @@
       drag.width = next;
       drag.moved = true;
       drag.ws.style.setProperty('--right-w', `${next}px`);
+      if (state.shelfOpen) syncShelfSidebarSpace();
       scheduleParaLayout();
     });
 
@@ -4552,6 +5601,7 @@
       const last = state.books.find((x) => x.id === s.lastBookId);
       if (last) await openBook(last.id);
       else if (state.books.length) openShelf();
+      ensureBookCovers();
     } catch (err) {
       $('#dict-meta').textContent = `初始化失败：${err.message}（请确认已启动本地服务）`;
       toast(`初始化失败：${err.message}`);
