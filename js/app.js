@@ -89,6 +89,7 @@
     paraView: null,
     paraToken: 0,
     paraEntries: [],
+    paraEntriesByBook: {},
     bookmarks: [],
     activeTransCardKey: '',
     transOpenChapters: new Set(),
@@ -216,6 +217,7 @@
         body: JSON.stringify({
           vocabulary: state.vocab,
           translations: state.translations,
+          paraEntriesByBook: state.paraEntriesByBook || {},
           settings: state.settings,
           bookmarks: state.bookmarks,
           lastBookId: state.currentBookId,
@@ -378,9 +380,9 @@
       a { color: ${palette.link} !important; text-decoration: none !important; }
       ::selection { background: ${palette.sel} !important; }
 
-      ruby.epub-vocab {
-        ruby-position: over;
-        ruby-align: center;
+      span.epub-vocab {
+        display: inline-block;
+        vertical-align: baseline;
         cursor: pointer;
         background: transparent !important;
         border: 0 !important;
@@ -390,17 +392,15 @@
         color: inherit !important;
         text-indent: 0 !important;
         text-shadow: none !important;
+        text-align: center;
+        line-height: 1.15 !important;
+        white-space: nowrap;
       }
-      ruby.epub-vocab .epub-word {
-        border-bottom: 1.5px solid ${palette.mark} !important;
-        padding-bottom: .5px;
-        border-radius: 1px;
-      }
-      ruby.epub-vocab:hover .epub-word { background: ${palette.sel}; }
-      ruby.epub-vocab rt.epub-gloss {
+      span.epub-vocab .epub-gloss {
+        display: block;
         font-family: -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif !important;
         font-size: .47em !important;
-        line-height: 1.25 !important;
+        line-height: 1.15 !important;
         font-weight: 500 !important;
         letter-spacing: 0 !important;
         color: ${palette.gloss} !important;
@@ -410,11 +410,17 @@
         text-transform: none !important;
         user-select: none;
         -webkit-user-select: none;
-        padding-bottom: 2px;
         pointer-events: none;
       }
-      .epub-hide-gloss ruby.epub-vocab rt.epub-gloss { display: none !important; }
-      ruby.epub-vocab.epub-phrase .epub-word {
+      span.epub-vocab .epub-word {
+        display: block;
+        border-bottom: 1.5px solid ${palette.mark} !important;
+        padding-bottom: .5px;
+        border-radius: 1px;
+      }
+      span.epub-vocab:hover .epub-word { background: ${palette.sel}; }
+      .epub-hide-gloss span.epub-vocab .epub-gloss { display: none !important; }
+      span.epub-vocab.epub-phrase .epub-word {
         border-bottom-style: double !important;
         border-bottom-width: 3px !important;
       }
@@ -729,9 +735,9 @@
         if (hit.index > last) frag.appendChild(doc.createTextNode(text.slice(last, hit.index)));
         const entry = state.vocab[hit.key];
         const glossText = shortGloss(entry) || hit.key;
-        // 用 <ruby> 注音结构：单词/词组为基底，中文释义排在正上方，
-        // 浏览器会把注音计入行高，因此不会遮挡上一行文字。
-        const ruby = doc.createElement('ruby');
+        // 用行内块（上下两行：中文释义在上、单词在下）：整块高度计入行盒，
+        // 即使一行里多个词都有注释、或行距调小，也不会与上一行文字重叠。
+        const ruby = doc.createElement('span');
         ruby.className = `epub-vocab${hit.phrase ? ' epub-phrase' : ''}`;
         ruby.dataset.word = hit.key;
         ruby.dataset.original = hit.text;
@@ -739,10 +745,10 @@
         const base = doc.createElement('span');
         base.className = 'epub-word';
         base.textContent = hit.text;
-        const gloss = doc.createElement('rt');
+        const gloss = doc.createElement('span');
         gloss.className = 'epub-gloss';
         gloss.textContent = glossText;
-        ruby.append(base, gloss);
+        ruby.append(gloss, base);
         ruby.title = normalizeMeaning(entry.translation || '').split('\n')[0] || hit.key;
         frag.appendChild(ruby);
         last = hit.index + hit.length;
@@ -785,9 +791,19 @@
   }
 
   // ---------------------------------------------------------------- paragraph translation
+  // 段落规范化文本：统一空白，并清理旧版本逐文本节点补空格遗留的“标点/引号旁多空格”，
+  // 保证段落 key 在有无单词注释、旧数据迁移前后都保持稳定。
+  function canonParaText(text) {
+    return String(text || '')
+      .replace(/\s+/g, ' ')
+      .replace(/\s+([.,;:!?)\]”’»])/g, '$1')
+      .replace(/([“‘«(\[])\s+/g, '$1')
+      .trim();
+  }
+
   function paragraphText(block) {
     try {
-      return plainTextOf(block).replace(/\s+/g, ' ').trim().slice(0, 12000);
+      return canonParaText(plainTextOf(block)).slice(0, 12000);
     } catch (_) {
       return '';
     }
@@ -825,17 +841,41 @@
   }
 
   function refreshParaBlock(block, doc) {
-    if (!block || !block.isConnected) return;
+    if (!block || !block.isConnected) return false;
     const text = paragraphText(block);
-    if (!text) return;
+    if (!text) return false;
     const key = hashText(text);
     block.dataset.paraKey = key;
+    // 旧数据里只有按原文保存的译文缓存、没有段落清单时，读到该段就自动恢复，无需重新点「译」
+    let restored = false;
+    if (!paraEntryOf(key)) {
+      const saved = savedTranslationOf(text);
+      if (saved) {
+        state.paraEntries.push({
+          key,
+          text,
+          status: 'done',
+          result: saved,
+          error: '',
+          collapsed: false,
+          loc: paraLocationOf(block),
+        });
+        restored = true;
+      }
+    }
     ensureParaButton(block, doc, key);
+    return restored;
   }
 
   function refreshParagraphs(doc) {
     if (!doc || !doc.body) return;
-    paraBlocks(doc).forEach((b) => refreshParaBlock(b, doc));
+    let restored = 0;
+    paraBlocks(doc).forEach((b) => { if (refreshParaBlock(b, doc)) restored += 1; });
+    if (restored) {
+      persistParaEntries();
+      syncParaButtons();
+      renderParaTransPane();
+    }
   }
 
   function syncParaButtons() {
@@ -873,72 +913,106 @@
     return null;
   }
 
-  function persistParaEntries() {
-    if (!state.currentBookId) return;
-    try {
-      const data = (state.paraEntries || []).map((e) => {
-        const out = {
-          key: e.key, text: e.text, collapsed: !!e.collapsed,
-          loc: e.loc && (e.loc.cfi || e.loc.href) ? { href: e.loc.href || '', cfi: e.loc.cfi || '', chapter: e.loc.chapter || '' } : null,
+  function paraEntryRecords() {
+    return (state.paraEntries || []).map((e) => {
+      const out = {
+        key: e.key, text: e.text, collapsed: !!e.collapsed,
+        loc: e.loc && (e.loc.cfi || e.loc.href) ? { href: e.loc.href || '', cfi: e.loc.cfi || '', chapter: e.loc.chapter || '' } : null,
+      };
+      // 译文正文与来源随段落一起存储，即使切换浏览器/换电脑也能恢复显示
+      if (e.result && e.result.text) {
+        out.result = {
+          text: e.result.text,
+          source: e.result.source || '',
+          provider: e.result.provider || '',
+          at: e.result.at || 0,
         };
-        // 译文正文与来源随段落一起存入 localStorage，即使服务端 state 丢失或切换引擎也能恢复显示
-        if (e.result && e.result.text) {
-          out.result = {
-            text: e.result.text,
-            source: e.result.source || '',
-            provider: e.result.provider || '',
-            at: e.result.at || 0,
-          };
-        }
-        return out;
+      }
+      return out;
+    });
+  }
+
+  function normalizeParaEntryRecords(arr) {
+    if (!Array.isArray(arr)) return [];
+    const rows = [];
+    const seen = new Set();
+    arr.forEach((it) => {
+      const rawText = String(it?.text || '').trim();
+      if (!rawText) return;
+      const text = canonParaText(rawText);
+      const key = hashText(text);
+      if (!text || seen.has(key)) return;
+      seen.add(key);
+      const inlineResult = it?.result && String(it.result.text || '').trim()
+        ? { text: String(it.result.text), source: it.result.source || '', provider: it.result.provider || '', at: it.result.at || 0, cached: true }
+        : null;
+      const saved = inlineResult || savedTranslationOf(text) || (rawText !== text ? savedTranslationOf(rawText) : null);
+      rows.push({
+        key,
+        text,
+        status: saved ? 'done' : 'idle',
+        result: saved || null,
+        error: '',
+        collapsed: !!it.collapsed,
+        loc: it.loc && (it.loc.cfi || it.loc.href) ? { href: it.loc.href || '', cfi: it.loc.cfi || '', chapter: it.loc.chapter || '' } : null,
       });
-      localStorage.setItem(paraStorageKey(state.currentBookId), JSON.stringify(data));
-    } catch (_) { /* ignore */ }
+    });
+    return rows;
+  }
+
+  function persistParaEntries() {
+    const bookId = state.currentBookId;
+    if (!bookId) return;
+    const data = paraEntryRecords();
+    if (!state.paraEntriesByBook || typeof state.paraEntriesByBook !== 'object') state.paraEntriesByBook = {};
+    state.paraEntriesByBook[bookId] = data;
+    try {
+      localStorage.setItem(paraStorageKey(bookId), JSON.stringify(data));
+    } catch (_) { /* localStorage 不可用或已满时仍由服务端文件保存 */ }
+    saveState();
   }
 
   function loadParaEntries(bookId) {
     state.paraEntries = [];
     if (!bookId) return;
-    try {
-      const storeKey = paraStorageKey(bookId);
-      let raw = localStorage.getItem(storeKey);
-      if (!raw) {
-        // 兼容旧版本（原前缀）保存在浏览器本地的段落译文记录
-        const legacy = localStorage.getItem(`ebub.paraEntries.${bookId}`);
-        if (legacy) {
-          raw = legacy;
-          try {
-            localStorage.setItem(storeKey, legacy);
-            localStorage.removeItem(`ebub.paraEntries.${bookId}`);
-          } catch (_) { /* ignore */ }
+    const all = state.paraEntriesByBook && typeof state.paraEntriesByBook === 'object' ? state.paraEntriesByBook : {};
+    const hasServer = Array.isArray(all[bookId]);
+    let records = null;
+    if (hasServer) {
+      // 服务端保存的是该书的完整译文清单，换电脑/换浏览器后优先使用它
+      records = all[bookId];
+    } else {
+      try {
+        const storeKey = paraStorageKey(bookId);
+        let raw = localStorage.getItem(storeKey);
+        if (!raw) {
+          // 兼容旧版本（原前缀）保存在浏览器本地的段落译文记录
+          const legacy = localStorage.getItem(`ebub.paraEntries.${bookId}`);
+          if (legacy) {
+            raw = legacy;
+            try {
+              localStorage.setItem(storeKey, legacy);
+              localStorage.removeItem(`ebub.paraEntries.${bookId}`);
+            } catch (_) { /* ignore */ }
+          }
         }
+        records = raw ? JSON.parse(raw) : [];
+      } catch (_) {
+        records = [];
       }
-      const arr = raw ? JSON.parse(raw) : [];
-      if (!Array.isArray(arr)) return;
-      const seen = new Set();
-      arr.forEach((it) => {
-        const text = String(it?.text || '').trim();
-        if (!text) return;
-        const key = it.key || hashText(text);
-        if (seen.has(key)) return;
-        seen.add(key);
-        const inlineResult = it?.result && String(it.result.text || '').trim()
-          ? { text: String(it.result.text), source: it.result.source || '', provider: it.result.provider || '', at: it.result.at || 0, cached: true }
-          : null;
-        const saved = inlineResult || savedTranslationOf(text);
-        state.paraEntries.push({
-          key,
-          text,
-          status: saved ? 'done' : 'idle',
-          result: saved || null,
-          error: '',
-          collapsed: !!it.collapsed,
-          loc: it.loc && (it.loc.cfi || it.loc.href) ? { href: it.loc.href || '', cfi: it.loc.cfi || '', chapter: it.loc.chapter || '' } : null,
-        });
-      });
-    } catch (_) {
-      state.paraEntries = [];
     }
+    state.paraEntries = normalizeParaEntryRecords(records);
+    // 旧数据迁移：旧版本在单词注释旁会多出空格，重算段落 key 后同步回写服务端/本地
+    let migrated = false;
+    if (Array.isArray(records)) {
+      records.forEach((it) => {
+        if (!it || !it.text) return;
+        const text = canonParaText(String(it.text));
+        if (it.key !== hashText(text) || String(it.text) !== text) migrated = true;
+      });
+    }
+    // 旧版只把清单存在浏览器 localStorage：首次升级时回写到服务端，之后换电脑也能恢复
+    if ((!hasServer && state.paraEntries.length) || (migrated && state.paraEntries.length)) persistParaEntries();
   }
 
   function findParaBlockByKey(key) {
@@ -1743,16 +1817,25 @@
   function plainTextOf(block) {
     if (!block) return '';
     try {
-      const doc = block.ownerDocument;
-      const walker = doc.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
-        acceptNode(n) {
-          const p = n.parentElement;
-          if (p && p.closest('rt, .epub-gloss, .epub-para-trans, .epub-para-btn, script, style, sup, button')) return NodeFilter.FILTER_REJECT;
-          return NodeFilter.FILTER_ACCEPT;
-        },
-      });
+      // 逐节点拼接原始文本，不在文本节点之间额外插入空格：
+      // 正文单词加注释后会把段落拆成更多文本节点，若按节点补空格会改变
+      // 段落文本与 key（如 “word , who”），导致已保存译文无法匹配显示。
       let out = '';
-      while (walker.nextNode()) out += `${walker.currentNode.nodeValue} `;
+      const skipTags = new Set(['RT', 'SCRIPT', 'STYLE', 'SUP', 'BUTTON']);
+      const walk = (node) => {
+        if (node.nodeType === 3) { out += node.nodeValue; return; }
+        if (node.nodeType !== 1) return;
+        const tag = node.tagName;
+        if (tag === 'SUP') { out += ' '; return; }
+        if (skipTags.has(tag)) return;
+        const cls = node.classList;
+        if (cls && (cls.contains('epub-gloss') || cls.contains('epub-para-trans') || cls.contains('epub-para-btn'))) return;
+        if (cls && cls.contains('epub-word')) { out += node.textContent; return; }
+        if (tag === 'BR' || tag === 'HR') { out += ' '; return; }
+        const children = node.childNodes;
+        for (let i = 0; i < children.length; i++) walk(children[i]);
+      };
+      walk(block);
       return out.replace(/\s+/g, ' ').trim();
     } catch (_) {
       return String(block.textContent || '').replace(/\s+/g, ' ').trim();
@@ -5586,6 +5669,8 @@
         }
       });
       state.translations = s.translations || {};
+      state.paraEntriesByBook = (s.paraEntriesByBook && typeof s.paraEntriesByBook === 'object')
+        ? s.paraEntriesByBook : {};
       state.bookmarks = Array.isArray(s.bookmarks) ? s.bookmarks.filter((x) => x && x.bookId) : [];
       state.settings = { ...DEFAULT_SETTINGS, ...(s.settings || {}) };
       state.books = b.books || [];
