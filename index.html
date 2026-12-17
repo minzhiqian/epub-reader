@@ -268,6 +268,13 @@
                 <option value="local">本地引擎（自建 LibreTranslate / Argos）</option>
               </select>
             </label>
+            <div class="sfield" id="mm-email-setting">
+              <span>MyMemory 邮箱 <em>可选，填了在线额度更高</em></span>
+              <div class="libre-row">
+                <input id="set-mymemory-email" type="email" placeholder="name@example.com" spellcheck="false" autocomplete="email">
+              </div>
+              <div class="muted small">填写后作为 <code>de</code> 参数随 MyMemory 在线翻译请求发送，免费额度更高（约 5 万字符/天，不填约 5000 字符/天，以 MyMemory 实际限制为准）。仅保存在本机设置中，使用本地引擎时不生效。</div>
+            </div>
             <div class="sfield" id="libre-setting">
               <span>本地引擎地址 <em id="libre-status" class="libre-status"></em></span>
               <div class="libre-row">

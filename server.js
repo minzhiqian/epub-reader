@@ -553,14 +553,25 @@ function joinTranslatedParts(parts) {
   return out;
 }
 
-async function translateWithMyMemory(text) {
+function normalizeMyMemoryEmail(raw) {
+  const v = String(raw || '').trim().slice(0, 200);
+  if (!v) return '';
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) ? v : '';
+}
+
+async function translateWithMyMemory(text, email) {
   const params = new URLSearchParams({ q: text, langpair: 'en|zh-CN' });
+  // MyMemory：带上有效邮箱作为 de 参数可提高每日免费字符额度
+  if (email) params.set('de', email);
   const res = await fetchWithTimeout(`https://api.mymemory.translated.net/get?${params}`, {}, 8000);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
   if (Number(data.responseStatus) !== 200) throw new Error(data.responseDetails || 'MyMemory failed');
   const translated = String(data.responseData?.translatedText || '').trim();
-  if (!translated || /MYMEMORY WARNING|QUERY LENGTH LIMIT/i.test(translated)) {
+  if (/MYMEMORY WARNING/i.test(translated)) {
+    throw new Error('MyMemory 今日免费额度已用完（可在设置中填写邮箱提高额度，或切换本地引擎）');
+  }
+  if (!translated || /QUERY LENGTH LIMIT/i.test(translated)) {
     throw new Error('MyMemory empty result');
   }
   return { text: translated, source: 'MyMemory' };
@@ -640,6 +651,7 @@ async function translateText(text, preferred = 'auto', options = {}) {
   if (!q) return { text: '', source: '' };
   const pref = ['auto', 'google', 'local'].includes(preferred) ? preferred : 'auto';
   const libreUrl = normalizeLibreUrl(options.libreUrl || options.baseUrl || DEFAULT_LIBRE_URL);
+  const mmEmail = normalizeMyMemoryEmail(options.email);
   const nocache = !!options.nocache;
   const cacheTag = pref === 'local' ? `local@${libreUrl}` : pref;
   // v2：改为按句拆分长段落，旧缓存键不再复用，避免继续返回此前被截断的译文
@@ -663,10 +675,10 @@ async function translateText(text, preferred = 'auto', options = {}) {
     : pref === 'google'
       ? [
           { name: 'google', run: translateWithGoogleUnofficial },
-          { name: 'mymemory', run: translateWithMyMemory },
+          { name: 'mymemory', run: (chunk) => translateWithMyMemory(chunk, mmEmail) },
         ]
       : [
-          { name: 'mymemory', run: translateWithMyMemory },
+          { name: 'mymemory', run: (chunk) => translateWithMyMemory(chunk, mmEmail) },
           { name: 'google', run: translateWithGoogleUnofficial },
         ];
 
@@ -874,7 +886,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/translate' && req.method === 'POST') {
       const body = await readJsonBody(req);
       const text = String(body.q || '').slice(0, 12000);
-      const result = await translateText(text, body.provider || 'auto', { libreUrl: body.libreUrl || body.baseUrl, nocache: !!body.force });
+      const result = await translateText(text, body.provider || 'auto', { libreUrl: body.libreUrl || body.baseUrl, email: body.email, nocache: !!body.force });
       return json(res, 200, result);
     }
 
