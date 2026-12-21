@@ -39,6 +39,36 @@
         <button id="btn-add-bookmark" class="mini-btn bm-quick" type="button" title="在当前位置添加书签（Alt + B）">＋ 书签</button>
       </div>
       <div class="toolbar-right">
+        <span class="speech-group" role="group" aria-label="朗读">
+          <button id="btn-read-chapter" class="mini-btn" type="button" title="优先从选中的文字或光标所在句开始连续朗读本章（再次点击停止）">朗读本章</button>
+          <span id="read-inline" class="read-inline" hidden>
+            <span id="read-bar-label" class="read-inline-label">正在朗读本章</span>
+            <button id="read-btn-here" class="read-inline-btn" type="button" title="从光标或选中位置开始朗读本章">从此处读</button>
+            <span class="read-inline-controls" role="group" aria-label="朗读控制">
+              <button id="read-btn-prev-para" class="read-ctrl" type="button" title="跳到上一段朗读" aria-label="上一段">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 4.5v15L4.5 12l11-7.5z"/><path d="M18.2 4.5h2.4v15h-2.4z"/></svg>
+              </button>
+              <button id="read-btn-pause" class="read-ctrl read-play" type="button" title="暂停朗读" aria-label="暂停朗读" aria-pressed="false">
+                <svg class="ico ico-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.2 4.6v14.8L19.6 12 7.2 4.6z"/></svg>
+                <svg class="ico ico-pause" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.2 4.6h4.1v14.8H6.2zM13.7 4.6h4.1v14.8h-4.1z"/></svg>
+              </button>
+              <button id="read-btn-next-para" class="read-ctrl" type="button" title="跳到下一段朗读" aria-label="下一段">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.4 4.5H5.8v15H3.4z"/><path d="M8.5 4.5L19.5 12 8.5 19.5z"/></svg>
+              </button>
+              <button id="read-btn-stop" class="read-ctrl read-stop" type="button" title="停止朗读" aria-label="停止朗读">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5.6" y="5.6" width="12.8" height="12.8" rx="2.6"/></svg>
+              </button>
+            </span>
+            <input id="read-progress" class="read-progress" type="range" min="0" max="0" step="1" value="0" aria-label="朗读进度" title="拖动调整朗读进度">
+            <span id="read-bar-pos" class="read-inline-pos"></span>
+            <span class="read-rate-wrap" title="朗读语速">
+              <select id="read-rate" class="read-rate" aria-label="朗读语速"></select>
+              <span class="read-rate-arrow" aria-hidden="true">▾</span>
+            </span>
+          </span>
+          <button id="btn-read-trans" class="mini-btn" type="button" title="从当前页面之后的一条译文开始连续朗读本章译文（再次点击停止）">朗读译文</button>
+        </span>
+        <span class="divider"></span>
         <button id="font-dec" class="mini-btn" title="缩小字号">A−</button>
         <button id="font-inc" class="mini-btn" title="放大字号">A＋</button>
         <input id="toolbar-width" class="tb-range" type="range" min="460" max="1040" step="20" title="页面宽窄（每行显示字数）">
@@ -155,10 +185,11 @@
           <div class="trans-head">
             <span class="trans-count" id="trans-count">段落译文</span>
             <span class="trans-tools">
-              <select id="trans-engine" class="trans-engine" title="选择翻译引擎：在线 API 或本地 LibreTranslate（Argos）" aria-label="翻译引擎">
-                <option value="auto">在线 API</option>
-                <option value="google">Google 备用</option>
-                <option value="local">本地引擎</option>
+              <select id="trans-engine" class="trans-engine" title="选择翻译引擎：在线匿名接口（自动备用）或本地 LibreTranslate（Argos）" aria-label="翻译引擎">
+                <option value="auto">在线自动</option>
+                <option value="sogou">搜狗</option>
+                <option value="google">Google</option>
+                <option value="local">本地</option>
               </select>
               <button id="trans-font-dec" class="text-btn" type="button" title="缩小译文字号">A−</button>
               <span class="trans-font-val" id="trans-font-val">15px</span>
@@ -244,11 +275,12 @@
             </label>
             <label class="sfield check"><input id="set-twopage" type="checkbox"><span>双页并排显示（左右两页，左右方向翻页）</span></label>
             <label class="sfield"><span>朗读语速 <em id="set-rate-val"></em></span>
-              <input id="set-rate" type="range" min="0.6" max="1.4" step="0.1">
+              <input id="set-rate" type="range" min="0.5" max="2" step="0.1">
             </label>
             <label class="sfield"><span>单词发音口音</span>
               <select id="set-accent"><option value="us">美式发音（US）</option><option value="uk">英式发音（UK）</option></select>
             </label>
+            <label class="sfield check"><input id="set-read-autopage" type="checkbox"><span>朗读时自动翻页（跟随当前句滚动 / 翻页）</span></label>
             <label class="sfield"><span>阅读主题</span>
               <select id="set-theme"><option value="paper">纸张白</option><option value="sepia">米黄</option><option value="night">夜间</option></select>
             </label>
@@ -263,8 +295,9 @@
             </div>
             <label class="sfield"><span>翻译服务</span>
               <select id="set-translate">
-                <option value="auto">在线 API（MyMemory → Google 备用）</option>
-                <option value="google">在线 API（Google 非官方优先）</option>
+                <option value="auto">在线 API（MyMemory → 搜狗 → Google 自动备用）</option>
+                <option value="sogou">搜狗翻译优先（网页匿名接口，无需注册）</option>
+                <option value="google">Google 备用优先（非官方，需能访问 Google）</option>
                 <option value="local">本地引擎（自建 LibreTranslate / Argos）</option>
               </select>
             </label>
@@ -287,7 +320,7 @@
               词库：<a href="https://github.com/skywind3000/ECDICT" target="_blank" rel="noopener">ECDICT 开源英汉词典</a>（MIT，约 77 万词条）<br>
               单词发音：有道词典真人发音（本地缓存，离线可重播），失败时回退系统语音<br>
               在线英文释义：dictionaryapi.dev / Wiktionary（CC BY-SA 3.0）<br>
-              句子翻译：在线 API（MyMemory / Google 非官方），或本地 LibreTranslate（Argos 引擎）。
+              句子翻译：在线匿名接口（MyMemory / 搜狗翻译 / Google 非官方，自动回退），或本地 LibreTranslate（Argos 引擎）。
             </div>
           </div>
         </section>

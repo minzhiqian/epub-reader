@@ -597,6 +597,73 @@ async function translateWithGoogleUnofficial(text) {
   return { text: pieces.trim(), source: 'Google Translate (非官方接口)' };
 }
 
+// 搜狗翻译（网页匿名接口，无需注册）：先取页面里的会话 uuid 与 Cookie，再按固定规则签名调用
+async function translateWithSogou(text) {
+  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+  const pageUrl = `https://fanyi.sogou.com/text?keyword=${encodeURIComponent(String(text || '').slice(0, 60))}&transfrom=auto&transto=zh-CHS&model=general`;
+  const pageRes = await fetchWithTimeout(pageUrl, {
+    headers: { 'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9', Referer: 'https://fanyi.sogou.com/' },
+  }, 9000);
+  if (!pageRes.ok) throw new Error(`页面 HTTP ${pageRes.status}`);
+  const cookies = typeof pageRes.headers.getSetCookie === 'function' ? pageRes.headers.getSetCookie() : [];
+  const cookie = cookies.map((c) => String(c).split(';')[0]).filter(Boolean).join('; ');
+  const html = await pageRes.text();
+  const meta = html.match(/name="reqinfo"\s+content="([^"]+)"/);
+  const uuidMatch = meta ? meta[1].match(/uuid:([^,]+)/) : null;
+  const uuid = uuidMatch ? uuidMatch[1].trim() : '';
+  if (!uuid) throw new Error('未获取到会话标识');
+  const salt = '109984457';
+  const sign = crypto.createHash('md5').update(`auto${'zh-CHS'}${text}${salt}`).digest('hex');
+  const form = new URLSearchParams({
+    from: 'auto', to: 'zh-CHS', text, client: 'pc', fr: 'browser_pc', needQc: '1', s: sign, uuid, exchange: 'false',
+  });
+  const res = await fetchWithTimeout('https://fanyi.sogou.com/api/transpc/text/result', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      'User-Agent': UA,
+      Referer: pageUrl,
+      Origin: 'https://fanyi.sogou.com',
+      Cookie: cookie,
+      'X-Requested-With': 'XMLHttpRequest',
+    },
+    body: form.toString(),
+  }, 9000);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  const tr = data?.data?.translate;
+  if (tr?.errorCode && String(tr.errorCode) !== '0') throw new Error(`搜狗翻译错误 ${tr.errorCode}`);
+  const out = String(tr?.dit || '').trim();
+  if (!out) throw new Error('搜狗翻译返回空结果');
+  return { text: out, source: '搜狗翻译（网页匿名接口）' };
+}
+
+// 彩云小译（网页匿名接口，无需注册，可能有频率限制）
+async function translateWithCaiyun(text) {
+  const res = await fetchWithTimeout('https://api.interpreter.caiyunai.com/v1/translator', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-authorization': 'token 3975l6lr5pcbvidl6jl2',
+      Origin: 'https://fanyi.caiyunapp.com',
+      Referer: 'https://fanyi.caiyunapp.com/',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    },
+    body: JSON.stringify({
+      source: [text],
+      trans_type: 'en2zh',
+      request_id: `web${Date.now()}${Math.random().toString(36).slice(2, 7)}`,
+      detect: true,
+    }),
+  }, 12000);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  if (Number(data?.rc) !== 0) throw new Error(data?.message || '彩云小译请求被拒绝');
+  const out = Array.isArray(data.target) ? data.target.join('') : '';
+  if (!out.trim()) throw new Error('彩云小译返回空结果');
+  return { text: out.trim(), source: '彩云小译（匿名接口）' };
+}
+
 const DEFAULT_LIBRE_URL = process.env.LIBRETRANSLATE_URL || 'http://127.0.0.1:5000';
 
 function normalizeLibreUrl(raw) {
@@ -649,7 +716,7 @@ function providerErrorReason(err, pref, libreUrl) {
 async function translateText(text, preferred = 'auto', options = {}) {
   const q = String(text || '').trim();
   if (!q) return { text: '', source: '' };
-  const pref = ['auto', 'google', 'local'].includes(preferred) ? preferred : 'auto';
+  const pref = ['auto', 'google', 'local', 'sogou', 'caiyun'].includes(preferred) ? preferred : 'auto';
   const libreUrl = normalizeLibreUrl(options.libreUrl || options.baseUrl || DEFAULT_LIBRE_URL);
   const mmEmail = normalizeMyMemoryEmail(options.email);
   const nocache = !!options.nocache;
@@ -668,19 +735,23 @@ async function translateText(text, preferred = 'auto', options = {}) {
   const chunkOptionsByProvider = {
     local: { maxChars: 900 },
     google: { maxChars: 900 },
+    sogou: { maxChars: 1000 },
+    caiyun: { maxChars: 900 },
     mymemory: { maxChars: 420, maxBytes: 420 },
   };
+  const sogou = { name: 'sogou', run: translateWithSogou };
+  const caiyun = { name: 'caiyun', run: translateWithCaiyun };
+  const google = { name: 'google', run: translateWithGoogleUnofficial };
+  const mymemory = { name: 'mymemory', run: (chunk) => translateWithMyMemory(chunk, mmEmail) };
   const providers = pref === 'local'
     ? [{ name: 'local', run: (chunk) => translateWithLibre(chunk, libreUrl) }]
     : pref === 'google'
-      ? [
-          { name: 'google', run: translateWithGoogleUnofficial },
-          { name: 'mymemory', run: (chunk) => translateWithMyMemory(chunk, mmEmail) },
-        ]
-      : [
-          { name: 'mymemory', run: (chunk) => translateWithMyMemory(chunk, mmEmail) },
-          { name: 'google', run: translateWithGoogleUnofficial },
-        ];
+      ? [google, sogou, mymemory, caiyun]
+      : pref === 'sogou'
+        ? [sogou, mymemory, google, caiyun]
+        : pref === 'caiyun'
+          ? [caiyun, sogou, mymemory, google]
+          : [mymemory, sogou, google, caiyun];
 
   let lastError = null;
   let result = null;
