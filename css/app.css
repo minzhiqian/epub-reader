@@ -53,6 +53,7 @@ a { color: var(--accent); }
 
 #app {
   position: relative; height: 100vh; display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: 60px 46px 1fr 30px;
 }
 
@@ -101,7 +102,11 @@ a { color: var(--accent); }
   display: flex; align-items: center; justify-content: space-between;
   padding: 0 16px; background: var(--surface-2); border-bottom: 1px solid var(--line);
 }
-.toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 8px; }
+.toolbar-left, .toolbar-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.toolbar-left { flex: 1 1 auto; overflow: hidden; }
+.toolbar-right { flex: 0 0 auto; }
+.toolbar-left > .chapter-label { flex: 0 1 auto; }
+.toolbar-left > .bm-quick { flex: 0 0 auto; }
 .tab, .icon-btn, .mini-btn {
   border: 0; background: transparent; color: var(--muted);
   border-radius: 7px; padding: 6px 10px; font-size: 13px;
@@ -110,6 +115,14 @@ a { color: var(--accent); }
 .icon-btn:hover, .mini-btn:hover, .tab:hover { background: var(--accent-soft); color: var(--accent-ink); }
 .icon-btn { font-size: 20px; line-height: 1; padding: 2px 10px 5px; }
 .mini-btn { font-size: 12px; padding: 4px 8px; border: 1px solid var(--line); }
+.speech-group { display: inline-flex; align-items: center; gap: 4px; }
+.speech-group .mini-btn { padding: 4px 7px; white-space: nowrap; }
+.speech-group .mini-btn.active {
+  background: var(--accent-soft); border-color: var(--accent);
+  color: var(--accent-ink); font-weight: 600;
+}
+.speech-group .mini-btn.unavailable { color: var(--muted); opacity: .5; background: transparent; }
+.speech-group .mini-btn.unavailable:hover { color: var(--muted); background: transparent; border-color: var(--line); }
 .tb-range { width: 92px; height: 16px; accent-color: var(--accent); cursor: pointer; }
 #spread-toggle.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
 .mini-select {
@@ -117,7 +130,7 @@ a { color: var(--accent); }
   border-radius: 7px; padding: 4px 6px; font-size: 12px;
 }
 .divider { width: 1px; height: 18px; background: var(--line); margin: 0 4px; }
-.chapter-label { font-size: 12px; color: var(--muted); max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chapter-label { font-size: 12px; color: var(--muted); max-width: 280px; min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .switch { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); cursor: pointer; }
 .switch input { accent-color: var(--accent); }
 .online-dot { width: 8px; height: 8px; border-radius: 50%; background: #c9a23c; }
@@ -669,7 +682,109 @@ body.book-open .toast { bottom: 58px; }
 .side-dict .wp-source { margin-top: 12px; }
 .side-dict .wp-links { margin-top: 8px; }
 .side-analysis { padding: 12px 13px 24px; font-size: 12px; line-height: 1.75; }
-/* ---------- 段落译文栏：与原文段落逐段对齐、同步滚动 ---------- */
+/* ---------- 连续朗读：进度与控制在顶部工具栏「朗读本章」旁内嵌显示 ---------- */
+.read-inline {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 7px 2px 5px; margin: 0 2px;
+  border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface); min-width: 0;
+  font-size: 11px; color: var(--ink); line-height: 1.4;
+  box-shadow: 0 1px 2px rgba(20, 35, 31, .05);
+}
+.read-inline[hidden] { display: none; }
+.read-inline-label {
+  font-size: 11px; font-weight: 600; color: var(--accent-ink);
+  background: var(--accent-soft); border-radius: 999px; padding: 1px 7px;
+  white-space: nowrap; flex: 0 0 auto;
+}
+.read-inline-label[hidden] { display: none; }
+.read-inline-btn {
+  border: 0; background: transparent; color: var(--muted);
+  border-radius: 999px; padding: 2px 6px; font-size: 11px; line-height: 1.5;
+  white-space: nowrap; flex: 0 0 auto;
+}
+.read-inline-btn:hover { background: var(--accent-soft); color: var(--accent-ink); }
+.read-inline-btn[hidden] { display: none; }
+.read-inline-controls { display: inline-flex; align-items: center; gap: 1px; flex: 0 0 auto; }
+.read-inline-controls[hidden] { display: none; }
+.read-ctrl {
+  flex: 0 0 auto; width: 26px; height: 26px; padding: 0;
+  display: inline-grid; place-items: center;
+  border: 0; border-radius: 50%; background: transparent; color: var(--ink);
+  transition: background .15s, color .15s, transform .1s;
+}
+.read-ctrl svg { width: 17px; height: 17px; fill: currentColor; display: block; }
+.read-ctrl:hover:not(:disabled):not(.is-disabled) { background: var(--accent-soft); color: var(--accent-ink); }
+.read-ctrl:active:not(:disabled):not(.is-disabled) { transform: scale(.93); }
+.read-ctrl:disabled, .read-ctrl.is-disabled { opacity: .28; cursor: default; }
+.read-ctrl[hidden] { display: none; }
+.read-play {
+  width: 30px; height: 30px;
+  background: var(--accent-soft); color: var(--accent-ink);
+}
+.read-play:hover:not(:disabled) { background: var(--accent); color: #fff; }
+.read-play .ico { width: 16px; height: 16px; }
+.read-play .ico-play { display: none; }
+.read-play .ico-pause { display: block; }
+.read-play.is-paused .ico-play { display: block; }
+.read-play.is-paused .ico-pause { display: none; }
+.read-stop { width: 24px; height: 24px; }
+.read-progress {
+  -webkit-appearance: none; appearance: none;
+  width: 124px; min-width: 70px; max-width: 168px; height: 18px; margin: 0 2px;
+  background: transparent; cursor: pointer; flex: 0 1 auto;
+  --pct: 0%;
+}
+.read-progress::-webkit-slider-runnable-track {
+  height: 4px; border-radius: 999px;
+  background: linear-gradient(to right, var(--accent) 0, var(--accent) var(--pct), var(--line) var(--pct), var(--line) 100%);
+}
+.read-progress::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none;
+  width: 12px; height: 12px; margin-top: -4px;
+  border-radius: 50%; background: var(--accent);
+  border: 2px solid var(--surface); box-shadow: 0 0 0 1px var(--accent);
+}
+.read-progress::-moz-range-track { height: 4px; border-radius: 999px; background: var(--line); }
+.read-progress::-moz-range-progress { height: 4px; border-radius: 999px; background: var(--accent); }
+.read-progress::-moz-range-thumb {
+  width: 12px; height: 12px; border-radius: 50%; background: var(--accent);
+  border: 2px solid var(--surface); box-shadow: 0 0 0 1px var(--accent);
+}
+.read-progress:focus-visible { outline: 2px solid var(--accent-soft); outline-offset: 3px; }
+.read-progress:disabled { opacity: .45; cursor: default; }
+.read-inline-pos {
+  color: var(--muted); font-size: 11px; white-space: nowrap; flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+.read-rate-wrap { position: relative; display: inline-flex; align-items: center; flex: 0 0 auto; }
+.read-rate {
+  -webkit-appearance: none; appearance: none;
+  height: 22px; padding: 0 16px 0 7px; margin: 0;
+  border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface-2); color: var(--ink);
+  font: inherit; font-size: 11px; font-weight: 600; line-height: 1;
+  font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.read-rate:hover, .read-rate:focus-visible {
+  border-color: var(--accent); background: var(--accent-soft); color: var(--accent-ink); outline: none;
+}
+.read-rate-arrow {
+  position: absolute; right: 5px; top: 50%; transform: translateY(-52%);
+  font-size: 8px; line-height: 1; color: var(--muted); pointer-events: none;
+}
+/* 朗读进行中：工具栏自动收起次要控件，把空间让给内嵌朗读控制条 */
+body.reading-aloud .toolbar-right > .divider,
+body.reading-aloud #toolbar-width,
+body.reading-aloud #spread-toggle,
+body.reading-aloud #theme-select,
+body.reading-aloud #gloss-toggle,
+body.reading-aloud #online-dot { display: none; }
+body.reading-aloud .toolbar-left { min-width: 0; flex: 1 1 auto; overflow: hidden; }
+body.reading-aloud .chapter-label { max-width: 190px; }
+body.reading-aloud .toolbar-right { flex: 0 0 auto; min-width: 0; }
+
+/* ---------- 译文栏：与原文段落逐段对齐、同步滚动 ---------- */
 .pane-trans { overflow: hidden; }
 .trans-head {
   flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -690,21 +805,54 @@ body.book-open .toast { bottom: 58px; }
 .para-tr-text {
   font-size: var(--trans-font-size, 15px); line-height: 1.72; color: var(--ink);
   white-space: pre-wrap; word-break: break-word;
-  padding: 7px 26px 7px 10px; border-radius: 8px; background: var(--accent-soft);
+  padding: 7px 66px 7px 10px; border-radius: 8px; background: var(--accent-soft);
   border-left: 2px solid var(--accent);
 }
 .para-tr-text.loading { color: var(--muted); }
 .para-tr-text.error { color: var(--warn); background: rgba(176, 88, 60, .08); border-left-color: var(--warn); }
-.para-tr-fold, .para-tr-retry {
+/* 段落译文里可与原文互相对应的词汇：虚线提示可点击，点击后在原文高亮 */
+.para-tr-text .tr-term {
+  cursor: pointer;
+  border-radius: 3px;
+  text-decoration: underline dotted color-mix(in srgb, var(--accent) 60%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  transition: background-color .15s ease;
+}
+.para-tr-text .tr-term:hover { background: var(--accent-soft); }
+.para-tr-text .tr-term.hl {
+  background: #ffe08a;
+  color: #3b2c00;
+  box-shadow: 0 0 0 2px rgba(214, 158, 46, .55);
+  text-decoration: none;
+}
+.para-tr-text .tr-term.hl-picked {
+  background: #ffd15c;
+  box-shadow: 0 0 0 2px rgba(191, 138, 46, .8);
+}
+/* 换译/改写单词无法精确匹配时，高亮其在译文中所在的近似小语句段 */
+.para-tr-text .tr-seg {
+  border-radius: 4px;
+  transition: background-color .18s ease;
+}
+.para-tr-text .tr-seg.approx-hl {
+  background: rgba(255, 226, 150, .55);
+  box-shadow: 0 0 0 1px rgba(214, 158, 46, .38);
+}
+.para-tr-play, .para-tr-fold, .para-tr-retry {
   position: absolute; top: 4px; z-index: 1;
   border: 0; background: color-mix(in srgb, var(--surface) 72%, transparent); color: var(--muted);
   border-radius: 6px; padding: 2px 6px; font-size: 10px; line-height: 1.4; opacity: .55;
 }
 .para-tr-fold { right: 4px; }
 .para-tr-retry { right: 28px; }
+.para-tr-play { right: 52px; opacity: .8; }
+.para-tr-play.on { opacity: 1; color: var(--accent-ink); background: var(--accent-soft); }
 .para-tr:hover .para-tr-fold, .para-tr-fold:focus-visible,
-.para-tr:hover .para-tr-retry, .para-tr-retry:focus-visible { opacity: 1; color: var(--accent-ink); }
-.para-tr.collapsed .para-tr-retry { display: none; }
+.para-tr:hover .para-tr-retry, .para-tr-retry:focus-visible,
+.para-tr:hover .para-tr-play, .para-tr-play:focus-visible { opacity: 1; color: var(--accent-ink); }
+.para-tr.collapsed .para-tr-retry,
+.para-tr.collapsed .para-tr-play { display: none; }
 .para-tr.flash .para-tr-text { animation: paraTrFlash 1.15s ease-out; }
 @keyframes paraTrFlash {
   0% { box-shadow: 0 0 0 2px var(--accent); }
@@ -720,6 +868,11 @@ body.book-open .toast { bottom: 58px; }
 .para-tr.collapsed .para-tr-mini { display: block; }
 .para-tr.collapsed .para-tr-fold { top: 50%; transform: translateY(-50%); }
 .para-tr.collapsed .para-tr-fold { display: none; }
+/* 连续朗读当前句（CSS Custom Highlight API）；译文只高亮正在读的那一句，不再给整段加边框 */
+::highlight(epub-read-aloud) {
+  background-color: rgba(240, 190, 70, .52);
+  color: #1b1f1e;
+}
 .trans-setting-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
 .trans-setting-actions .mini-btn { font-size: 11px; }
 
@@ -935,10 +1088,31 @@ button.tc-group-head:hover { color: var(--accent-ink); }
 .sfield.check input { width: 15px; height: 15px; margin: 1px 0 0; accent-color: var(--accent); flex: 0 0 15px; }
 .settings-form .about { margin-top: 2px; }
 
+@media (max-width: 1040px) {
+  .read-inline-label { display: none; }
+  body.reading-aloud #btn-add-bookmark { display: none; }
+  body.reading-aloud .chapter-label { max-width: 140px; }
+  .read-progress { width: 90px; }
+  .read-inline { gap: 2px; padding: 2px 5px 2px 4px; }
+  .read-inline-btn { padding: 2px 4px; }
+  .read-ctrl { width: 24px; height: 24px; }
+  .read-play { width: 28px; height: 28px; }
+  .speech-group .mini-btn { padding: 4px 5px; font-size: 11px; }
+}
+/* 常显朗读条后，窄屏下隐藏次要的页面宽度滑块，保证章节标题、朗读入口和进度条不被挤出屏幕 */
+@media (max-width: 1120px) {
+  #toolbar-width { display: none; }
+}
+@media (max-width: 920px) {
+  .toolbar { padding: 0 12px; }
+}
 @media (max-width: 1080px) {
   .workspace { --left-w: 210px; --right-w: 286px; }
   .search-wrap input { width: 130px; }
   .brand-text small { display: none; }
+  .toolbar-right { gap: 6px; }
+  .speech-group { gap: 3px; }
+  .speech-group .mini-btn { padding: 4px 5px; font-size: 11px; }
 }
 @media (max-width: 860px) {
   .workspace { --left-w: 180px; }
